@@ -186,6 +186,18 @@ def collect_system() -> Dict[str, Any]:
 
 
 def collect_storage() -> Dict[str, Any]:
+    block_devices = discover_block_devices()
+    disks = block_devices.get("devices", [])
+    by_name: Dict[str, Dict[str, Any]] = {}
+    by_mount: Dict[str, Dict[str, Any]] = {}
+    for disk in disks:
+        name = str(disk.get("name") or "").strip()
+        if name:
+            by_name[name] = disk
+            by_name["/dev/" + name] = disk
+        for mp in disk.get("mountpoints") or []:
+            if mp:
+                by_mount[str(mp)] = disk
     filesystems: List[Dict[str, Any]] = []
     seen = set()
     try:
@@ -201,6 +213,8 @@ def collect_storage() -> Dict[str, Any]:
             usage = psutil.disk_usage(mountpoint)
         except (OSError, PermissionError):
             continue
+        device_path = str(partition.device or "")
+        disk_info = by_name.get(device_path) or by_name.get(Path(device_path).name) or by_mount.get(mountpoint)
         filesystems.append(
             {
                 "device": partition.device,
@@ -210,13 +224,14 @@ def collect_storage() -> Dict[str, Any]:
                 "used_bytes": usage.used,
                 "free_bytes": usage.free,
                 "percent": round(usage.percent, 1),
+                "location": disk_info.get("location") if disk_info else None,
+                "transport": disk_info.get("transport") if disk_info else None,
                 "quality": "ok",
             }
         )
-    block_devices = discover_block_devices()
     return {
         "filesystems": filesystems,
-        "disks": block_devices.get("devices", []),
+        "disks": disks,
         "disk_inventory": block_devices,
         "smart": unavailable("SMART inventory requires Linux smartctl and device permissions", "smartctl"),
     }

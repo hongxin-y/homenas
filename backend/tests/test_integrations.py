@@ -31,6 +31,29 @@ def test_lsblk_parser_flattens_read_only_inventory():
     result = parse_lsblk_json('{"blockdevices":[{"name":"sda","type":"disk","size":"1T","ro":false,"children":[{"name":"sda1","type":"part","mountpoints":["/srv"]}]}]}')
     assert result["available"] is True
     assert [item["name"] for item in result["devices"]] == ["sda", "sda1"]
+    assert result["devices"][0]["location"] is None
+
+
+def test_lsblk_parser_classifies_internal_and_external_disks():
+    payload = json.dumps({
+        "blockdevices": [
+            {
+                "name": "sda", "type": "disk", "size": "119.2G", "tran": "sata", "rm": False, "hotplug": False, "ro": False,
+                "children": [{"name": "sda2", "type": "part", "tran": None, "rm": False, "hotplug": False, "mountpoints": ["/"]}],
+            },
+            {
+                "name": "sdc", "type": "disk", "size": "4.5T", "tran": "usb", "rm": False, "hotplug": True, "ro": False,
+                "children": [{"name": "sdc1", "type": "part", "tran": None, "rm": False, "hotplug": True, "mountpoints": ["/srv/seafile-data"]}],
+            },
+        ]
+    })
+    devices = {item["name"]: item for item in parse_lsblk_json(payload)["devices"]}
+    assert devices["sda"]["location"] == "internal"
+    assert devices["sda2"]["location"] == "internal"
+    assert devices["sda2"]["transport"] == "sata"
+    assert devices["sdc"]["location"] == "external"
+    assert devices["sdc1"]["location"] == "external"
+    assert devices["sdc1"]["transport"] == "usb"
 
 
 def test_mihomo_traffic_tracker_uses_deltas_and_aggregates_subdomains():

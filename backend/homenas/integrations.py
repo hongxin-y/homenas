@@ -729,10 +729,19 @@ def discover_block_devices() -> Dict[str, Any]:
     """Read physical/partition inventory with lsblk JSON; never mutates disks."""
     if not shutil.which("lsblk"):
         return {"available": False, "devices": [], "reason": "lsblk 未安装"}
-    probe = fixed_command(["lsblk", "-J", "-o", "NAME,TYPE,SIZE,MODEL,FSTYPE,MOUNTPOINTS,RO"], timeout=4)
+    probe = fixed_command(["lsblk", "-J", "-o", "NAME,TYPE,SIZE,MODEL,FSTYPE,MOUNTPOINTS,RO,TRAN,RM,HOTPLUG"], timeout=4)
     if not probe["ok"]:
         return {"available": False, "devices": [], "reason": "lsblk 查询失败"}
     return parse_lsblk_json(probe["stdout"])
+
+
+def _classify_disk_location(transport: Optional[str], removable: Optional[bool], hotplug: Optional[bool]) -> Optional[str]:
+    tran = (transport or "").strip().lower()
+    if tran in {"usb", "firewire", "mmc"} or removable is True or hotplug is True:
+        return "external"
+    if tran in {"sata", "nvme", "ata", "scsi", "sas"} and removable is not True and hotplug is not True:
+        return "internal"
+    return None
 
 
 def parse_lsblk_json(payload: str) -> Dict[str, Any]:
@@ -741,9 +750,19 @@ def parse_lsblk_json(payload: str) -> Dict[str, Any]:
     except ValueError:
         return {"available": False, "devices": [], "reason": "lsblk 返回无法解析"}
 
-    def flatten(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def flatten(
+        items: List[Dict[str, Any]],
+        parent_transport: Optional[str] = None,
+        parent_removable: Optional[bool] = None,
+        parent_hotplug: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
         result: List[Dict[str, Any]] = []
         for item in items:
+            raw_tran = item.get("tran")
+            transport = (str(raw_tran).strip().lower() if raw_tran else parent_transport) or None
+            removable = bool(item.get("rm")) if item.get("rm") is not None else parent_removable
+            hotplug = bool(item.get("hotplug")) if item.get("hotplug") is not None else parent_hotplug
+            location = _classify_disk_location(transport, removable, hotplug)
             result.append({
                 "name": item.get("name"),
                 "type": item.get("type"),
@@ -752,8 +771,12 @@ def parse_lsblk_json(payload: str) -> Dict[str, Any]:
                 "fstype": item.get("fstype"),
                 "mountpoints": item.get("mountpoints") or [],
                 "read_only": item.get("ro"),
+                "transport": transport,
+                "removable": removable,
+                "hotplug": hotplug,
+                "location": location,
             })
-            result.extend(flatten(item.get("children") or []))
+            result.extend(flatten(item.get("children") or [], transport, removable, hotplug))
         return result
 
     return {"available": True, "devices": flatten(raw.get("blockdevices") or []), "source": "lsblk"}

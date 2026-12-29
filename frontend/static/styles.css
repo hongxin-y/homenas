@@ -197,6 +197,9 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .status-pill.ok { color: var(--success); background: var(--success-wash); border-color: #b8dfd1; }
 .status-pill.warn { color: var(--warning); background: var(--warning-wash); border-color: #ead39c; }
 .status-pill.bad { color: var(--danger); background: var(--danger-wash); border-color: #e7b6b6; }
+.disk-tag { display: inline-flex; align-items: center; padding: 3px 8px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.disk-tag.internal { color: var(--ink-soft); background: var(--surface-muted); border-color: var(--line-strong); }
+.disk-tag.external { color: var(--info); background: var(--info-wash); border-color: #c5d3e8; }
 .notice { padding: 12px 14px; color: var(--ink-soft); background: var(--info-wash); border-left: 3px solid var(--info); border-radius: 8px; font-size: 12px; line-height: 1.65; }
 
 /* Data rows & lists */
