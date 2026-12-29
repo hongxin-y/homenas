@@ -149,3 +149,81 @@ def test_energy_records_for_period_returns_package_only(tmp_path):
     assert recent == [("2026-11-09T10:00:00+00:00", 1.0, 1.0)]
     db.close()
 
+
+def test_tou_annualization_weights_peak_and_valley_schedule_and_tiers():
+    tariff = shanghai_tariff(1)
+    # Use a fixed UTC timestamp that corresponds to 2026-11-09 18:00:00 UTC (02:00 CST, valley).
+    now = datetime(2026, 11, 9, 18, 0, 0, tzinfo=timezone.utc)
+    # 1h peak (10:00 UTC = 18:00 CST) at 12W -> 600 samples x 6s x 12W = 72J each
+    peak_start = datetime(2026, 11, 9, 9, 0, 0, tzinfo=timezone.utc)
+    peak_records = [((peak_start + timedelta(seconds=6 * i)).isoformat(), 72.0, 12.0) for i in range(600)]
+    # 5h valley (13:00-18:00 UTC = 21:00-02:00 CST -> wait: 14:00-18:00 UTC = 22:00-02:00 CST is strictly valley)
+    valley_start = datetime(2026, 11, 9, 14, 0, 0, tzinfo=timezone.utc)
+    valley_records = [((valley_start + timedelta(seconds=6 * i)).isoformat(), 36.0, 6.0) for i in range(2400)]  # 4h at 6W
+
+    from homenas.power_cost import _rolling_package_stats
+    stats = _rolling_package_stats(peak_records + valley_records, tariff, now=now)
+    assert stats is not None
+    assert stats["method"] == "tou_weighted"
+    assert stats["unobserved_band_fallback"] is False
+    # Peak: 12W * 5840h = 70.08 kWh; Valley: 6W * 2920h = 17.52 kWh
+    assert round(stats["bands"]["peak"]["annual_kwh"], 4) == 70.08
+    assert round(stats["bands"]["valley"]["annual_kwh"], 4) == 17.52
+    assert round(stats["package_kwh"], 4) == 87.6
+    # Verify tier 1/2/3 annual costs
+    tiers = {item["tier"]: item for item in stats["tiers"]}
+    assert set(tiers.keys()) == {1, 2, 3}
+    assert round(tiers[1]["cny"], 4) == round(70.08 * 0.617 + 17.52 * 0.307, 4)
+    assert round(tiers[2]["cny"], 4) == round(70.08 * 0.677 + 17.52 * 0.337, 4)
+    assert round(tiers[3]["cny"], 4) == round(70.08 * 0.977 + 17.52 * 0.487, 4)
+    assert round(stats["cny"], 4) == round(tiers[1]["cny"], 4)
+
+
+def test_tou_annualization_valley_only_backfills_peak_with_average_watts():
+    tariff = shanghai_tariff(1)
+    now = datetime(2026, 11, 9, 18, 0, 0, tzinfo=timezone.utc)  # 02:00 CST (valley)
+    valley_start = datetime(2026, 11, 9, 16, 0, 0, tzinfo=timezone.utc)  # 00:00-02:00 CST
+    valley_records = [((valley_start + timedelta(seconds=6 * i)).isoformat(), 60.0, 10.0) for i in range(1200)]
+
+    from homenas.power_cost import _rolling_package_stats
+    stats = _rolling_package_stats(valley_records, tariff, now=now)
+    assert stats is not None
+    assert stats["unobserved_band_fallback"] is True
+    assert stats["bands"]["peak"]["watts_basis"] == "overall_avg"
+    assert round(stats["bands"]["peak"]["annual_kwh"], 4) == 58.4
+    assert round(stats["bands"]["valley"]["annual_kwh"], 4) == 29.2
+    # Must NOT be 87.6 * 0.307 (all-valley distortion)
+    assert round(stats["cny"], 4) == round(58.4 * 0.617 + 29.2 * 0.307, 4)
+
+
+def test_tou_annualization_progressive_tier_crossing():
+    from homenas.power_cost import _tou_annualized_breakdown
+    tariff = shanghai_tariff(1)
+    # 5000 kWh/yr split 2/3 peak + 1/3 valley (constant ~570.776 W)
+    watts = 5000000.0 / 8760.0
+    tou = _tou_annualized_breakdown(tariff, {}, watts, fallback_basis="overall_avg")
+    tiers = {item["tier"]: item for item in tou["tiers"]}
+    assert round(tou["package_kwh"], 4) == 5000.0
+
+    # Tier 1 start: 3120 at tier 1 + 1680 at tier 2 + 200 at tier 3
+    t1 = tiers[1]
+    assert t1["crossed_tier"] is True
+    assert [round(s["kwh"], 2) for s in t1["slices"]] == [3120.0, 1680.0, 200.0]
+    weighted_t1 = (2 / 3) * 0.617 + (1 / 3) * 0.307
+    weighted_t2 = (2 / 3) * 0.677 + (1 / 3) * 0.337
+    weighted_t3 = (2 / 3) * 0.977 + (1 / 3) * 0.487
+    expected_t1 = 3120.0 * weighted_t1 + 1680.0 * weighted_t2 + 200.0 * weighted_t3
+    assert round(t1["cny"], 3) == round(expected_t1, 3)
+
+    # Tier 2 start: 1680 at tier 2 + 3320 at tier 3
+    t2 = tiers[2]
+    assert t2["crossed_tier"] is True
+    assert [round(s["kwh"], 2) for s in t2["slices"]] == [1680.0, 3320.0]
+    expected_t2 = 1680.0 * weighted_t2 + 3320.0 * weighted_t3
+    assert round(t2["cny"], 3) == round(expected_t2, 3)
+
+    # Tier 3 start: all 5000 at tier 3
+    t3 = tiers[3]
+    assert t3["crossed_tier"] is False
+    assert round(t3["cny"], 3) == round(5000.0 * weighted_t3, 3)
+

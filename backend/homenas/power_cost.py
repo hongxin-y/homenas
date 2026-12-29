@@ -19,9 +19,9 @@ SHANGHAI_TARIFF = {
         {"label": "valley", "name": "谷", "start": "22:00", "end": "06:00", "prices": [0.307, 0.337, 0.487]},
     ],
     "tiers": [
-        {"tier": 1, "name": "第一档", "annual_kwh": "0-3120"},
-        {"tier": 2, "name": "第二档", "annual_kwh": "3120-4800"},
-        {"tier": 3, "name": "第三档", "annual_kwh": ">4800"},
+        {"tier": 1, "name": "第一档", "annual_kwh": "0-3120", "capacity_kwh": 3120.0},
+        {"tier": 2, "name": "第二档", "annual_kwh": "3120-4800", "capacity_kwh": 1680.0},
+        {"tier": 3, "name": "第三档", "annual_kwh": ">4800", "capacity_kwh": None},
     ],
 }
 
@@ -136,6 +136,110 @@ def _parse_timestamp(value: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
+def _period_annual_hours(period: Dict[str, Any]) -> float:
+    start_hour, start_minute = (int(part) for part in period["start"].split(":"))
+    end_hour, end_minute = (int(part) for part in period["end"].split(":"))
+    start_minutes = start_hour * 60 + start_minute
+    end_minutes = end_hour * 60 + end_minute
+    duration_minutes = (end_minutes - start_minutes) if end_minutes > start_minutes else (24 * 60 - start_minutes + end_minutes)
+    return duration_minutes / 60.0 * 365.0
+
+
+def _tou_annualized_breakdown(
+    tariff: Dict[str, Any],
+    band_stats: Dict[str, Dict[str, float]],
+    fallback_watts: float,
+    fallback_basis: str = "overall_avg",
+    min_band_seconds: float = 60.0,
+) -> Dict[str, Any]:
+    selected_tier = normalize_tier(tariff.get("tier", 1))
+    periods = tariff.get("periods") or []
+    bands: Dict[str, Dict[str, Any]] = {}
+    total_kwh = 0.0
+    unobserved_fallback = False
+    for period in periods:
+        label = str(period.get("label") or "")
+        annual_hours = _period_annual_hours(period)
+        stat = band_stats.get(label) or {}
+        observed_seconds = float(stat.get("seconds") or 0.0)
+        observed_joules = float(stat.get("joules") or 0.0)
+        if observed_seconds >= min_band_seconds:
+            band_watts = observed_joules / observed_seconds
+            watts_basis = "observed"
+        else:
+            band_watts = float(fallback_watts)
+            watts_basis = fallback_basis
+            unobserved_fallback = True
+        annual_kwh = band_watts * annual_hours / 1000.0
+        total_kwh += annual_kwh
+        bands[label] = {
+            "label": label,
+            "name": period.get("name") or label,
+            "start": period.get("start"),
+            "end": period.get("end"),
+            "annual_hours": annual_hours,
+            "observed_hours": observed_seconds / 3600.0,
+            "average_watts": band_watts,
+            "watts_basis": watts_basis,
+            "annual_kwh": annual_kwh,
+            "price_cny_per_kwh": float(period["prices"][selected_tier - 1]),
+        }
+    tier_defs = list(tariff.get("tiers") or [])
+    tiers: list[Dict[str, Any]] = []
+    for start_idx, tier_info in enumerate(tier_defs):
+        tier_num = normalize_tier(tier_info.get("tier", start_idx + 1))
+        remaining_kwh = total_kwh
+        tier_cost = 0.0
+        period_costs: Dict[str, float] = {str(p.get("label") or ""): 0.0 for p in periods}
+        period_prices: Dict[str, float] = {
+            str(p.get("label") or ""): float(p["prices"][tier_num - 1]) for p in periods
+        }
+        slices: list[Dict[str, Any]] = []
+        cursor = start_idx
+        while remaining_kwh > 1e-9 and cursor < len(tier_defs):
+            cur_info = tier_defs[cursor]
+            cur_tier = normalize_tier(cur_info.get("tier", cursor + 1))
+            raw_cap = cur_info.get("capacity_kwh")
+            cap = float(raw_cap) if raw_cap is not None and cursor < len(tier_defs) - 1 else None
+            slice_kwh = remaining_kwh if cap is None else min(remaining_kwh, cap)
+            fraction = (slice_kwh / total_kwh) if total_kwh > 0 else 0.0
+            slice_cost = 0.0
+            for period in periods:
+                label = str(period.get("label") or "")
+                price = float(period["prices"][cur_tier - 1])
+                cost = bands[label]["annual_kwh"] * fraction * price
+                period_costs[label] += cost
+                slice_cost += cost
+            slices.append({
+                "tier": cur_tier,
+                "name": cur_info.get("name") or f"第{cur_tier}档",
+                "kwh": slice_kwh,
+                "cny": slice_cost,
+            })
+            tier_cost += slice_cost
+            remaining_kwh -= slice_kwh
+            cursor += 1
+        tiers.append({
+            "tier": tier_num,
+            "name": tier_info.get("name") or f"第{tier_num}档",
+            "annual_kwh_range": tier_info.get("annual_kwh"),
+            "prices": period_prices,
+            "costs": period_costs,
+            "cny": tier_cost,
+            "selected": tier_num == selected_tier,
+            "crossed_tier": len(slices) > 1,
+            "slices": slices,
+        })
+    selected_entry = next((item for item in tiers if item["selected"]), tiers[0] if tiers else None)
+    return {
+        "package_kwh": total_kwh,
+        "cny": selected_entry["cny"] if selected_entry is not None else None,
+        "bands": bands,
+        "tiers": tiers,
+        "unobserved_band_fallback": unobserved_fallback,
+    }
+
+
 def _rolling_package_stats(
     records: Iterable[Tuple[str, float, Optional[float]]],
     tariff: Optional[Dict[str, Any]],
@@ -146,7 +250,9 @@ def _rolling_package_stats(
 
     ``energy_records`` stores interval Joules and Watts.  Joules / Watts
     recovers the measured interval duration, so annualization uses actual
-    sampled time instead of treating a partial calendar day as a full day.
+    sampled time.  When a time-of-use tariff is active, each period (peak /
+    valley) is extrapolated using its true annual schedule hours (5840h /
+    2920h for Shanghai) rather than scaling observed cost linearly.
     """
     end = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
     cutoff = end - timedelta(hours=float(window_hours))
@@ -179,6 +285,7 @@ def _rolling_package_stats(
     observed_seconds = sum(item[2] for item in selected)
     if observed_seconds < MIN_ANNUALIZATION_SECONDS:
         return None
+    average_watts = total_joules / observed_seconds
     records_for_cost = [(item[0], item[1]) for item in selected]
     tariff_result = _records_cost(records_for_cost, tariff) if tariff is not None else None
     package_kwh = total_joules / 3600000.0
@@ -187,12 +294,31 @@ def _rolling_package_stats(
     else:
         observed_cost = None
     observed_hours = observed_seconds / 3600.0
-    annual_kwh = package_kwh * HOURS_PER_YEAR / observed_hours
-    annual_cost = observed_cost * (HOURS_PER_YEAR * 3600.0) / observed_seconds if observed_cost is not None else None
+    if tariff is not None:
+        band_stats: Dict[str, Dict[str, float]] = {}
+        for ts, joules, seconds in selected:
+            label, _name, _price = tariff_band(ts, tariff)
+            entry = band_stats.setdefault(label, {"joules": 0.0, "seconds": 0.0})
+            entry["joules"] += joules
+            entry["seconds"] += seconds
+        tou = _tou_annualized_breakdown(tariff, band_stats, average_watts, fallback_basis="overall_avg")
+        annual_kwh = tou["package_kwh"]
+        annual_cost = tou["cny"]
+        method = "tou_weighted"
+        bands = tou["bands"]
+        tiers = tou["tiers"]
+        unobserved_fallback = tou["unobserved_band_fallback"]
+    else:
+        annual_kwh = package_kwh * HOURS_PER_YEAR / observed_hours
+        annual_cost = None
+        method = "flat_linear"
+        bands = {}
+        tiers = []
+        unobserved_fallback = False
     return {
         "package_kwh": annual_kwh,
         "cny": annual_cost,
-        "average_watts": total_joules / observed_seconds,
+        "average_watts": average_watts,
         "window_hours": float(window_hours),
         "observed_hours": observed_hours,
         "coverage_ratio": min(1.0, observed_seconds / (window_hours * 3600.0)),
@@ -201,6 +327,10 @@ def _rolling_package_stats(
         "window_end": selected[-1][0],
         "observed_package_kwh": package_kwh,
         "observed_cost_cny": observed_cost,
+        "method": method,
+        "bands": bands,
+        "tiers": tiers,
+        "unobserved_band_fallback": unobserved_fallback,
     }
 
 
@@ -250,17 +380,37 @@ def current_cost(
         annual_kwh = rolling["package_kwh"]
         annual_cost = rolling["cny"] if rolling["cny"] is not None else annual_kwh * (current_rate if tariff is not None else price)
         annual_basis = "rolling_24h"
+        annual_method = rolling.get("method")
+        annual_bands = rolling.get("bands") or {}
+        annual_tiers = rolling.get("tiers") or []
+        unobserved_fallback = bool(rolling.get("unobserved_band_fallback"))
     elif current_kwh_per_day is not None:
         # This fallback is only used before enough historical intervals exist.
-        # It is explicitly labeled so it cannot be mistaken for a full-day
-        # measurement from midnight.
-        annual_kwh = current_kwh_per_day * 365.0
-        annual_cost = annual_kwh * (current_rate if tariff is not None else price)
+        # When a TOU tariff is active, split by peak/valley annual hours (5840h / 2920h).
+        if tariff is not None and current_watts is not None:
+            tou = _tou_annualized_breakdown(tariff, {}, current_watts, fallback_basis="current_package_watts")
+            annual_kwh = tou["package_kwh"]
+            annual_cost = tou["cny"]
+            annual_method = "tou_weighted_current_watts"
+            annual_bands = tou["bands"]
+            annual_tiers = tou["tiers"]
+            unobserved_fallback = True
+        else:
+            annual_kwh = current_kwh_per_day * 365.0
+            annual_cost = annual_kwh * (current_rate if tariff is not None else price)
+            annual_method = "flat_linear"
+            annual_bands = {}
+            annual_tiers = []
+            unobserved_fallback = False
         annual_basis = "current_package_watts"
     else:
         annual_kwh = None
         annual_cost = None
         annual_basis = None
+        annual_method = None
+        annual_bands = {}
+        annual_tiers = []
+        unobserved_fallback = False
     return {
         "price_cny_per_kwh": price if tariff is None else None,
         "current_rate_cny_per_kwh": current_rate,
@@ -284,6 +434,7 @@ def current_cost(
         "annualized": {
             "available": annual_kwh is not None,
             "basis": annual_basis,
+            "method": annual_method,
             "package_kwh": annual_kwh,
             "cny": annual_cost,
             "window_hours": rolling.get("window_hours") if rolling is not None else None,
@@ -295,7 +446,10 @@ def current_cost(
             "window_end": rolling.get("window_end") if rolling is not None else None,
             "observed_package_kwh": rolling.get("observed_package_kwh") if rolling is not None else None,
             "observed_cost_cny": rolling.get("observed_cost_cny") if rolling is not None else None,
+            "bands": annual_bands,
+            "tiers": annual_tiers,
+            "unobserved_band_fallback": unobserved_fallback,
         },
         "tariff": tariff,
-        "semantics": "电费只按 CPU Package 能耗估算；年化优先使用最近 24 小时有效 Package 区间，数据不足时才退回当前功率估算；不代表整机插座电费。",
+        "semantics": "电费只按 CPU Package 能耗估算；年化按上海分时结构（峰 5840h + 谷 2920h）外推并给出三档边际对比，缺时段样本时用总体平均功率补齐；不代表整机插座电费。",
     }
