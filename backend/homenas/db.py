@@ -350,6 +350,58 @@ class Database:
             ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
+    def chart_history(self, window: str = "5m") -> Dict[str, Any]:
+        """Return bucket-aggregated chart points from SQLite up to 24 hours."""
+        windows = {
+            "5m": (5 * 60, 5),
+            "1h": (60 * 60, 30),
+            "6h": (6 * 60 * 60, 180),
+            "24h": (24 * 60 * 60, 600),
+        }
+        key = window if window in windows else "5m"
+        span_seconds, bucket_seconds = windows[key]
+        since = (datetime.now(timezone.utc) - timedelta(seconds=span_seconds)).isoformat()
+        metric_map = {
+            "cpu.percent": "cpu_percent",
+            "memory.percent": "memory_percent",
+            "network.rx": "rx",
+            "network.tx": "tx",
+            "power.package": "power_watts",
+        }
+        buckets: Dict[int, Dict[str, Any]] = {}
+        with self._lock:
+            for metric_name, field_name in metric_map.items():
+                rows = self.conn.execute(
+                    "SELECT CAST(strftime('%s', ts) AS INTEGER) / ? AS b, AVG(value), MAX(ts) "
+                    "FROM metric_samples WHERE metric = ? AND ts >= ? AND value IS NOT NULL "
+                    "GROUP BY b ORDER BY b",
+                    (bucket_seconds, metric_name, since),
+                ).fetchall()
+                for bucket_id, avg_val, max_ts in rows:
+                    if bucket_id is None:
+                        continue
+                    entry = buckets.setdefault(
+                        int(bucket_id),
+                        {
+                            "timestamp": max_ts,
+                            "cpu_percent": None,
+                            "memory_percent": None,
+                            "rx": None,
+                            "tx": None,
+                            "power_watts": None,
+                        },
+                    )
+                    if max_ts and (not entry["timestamp"] or max_ts > entry["timestamp"]):
+                        entry["timestamp"] = max_ts
+                    entry[field_name] = float(avg_val) if avg_val is not None else None
+        points = [buckets[k] for k in sorted(buckets.keys())]
+        return {
+            "window": key,
+            "span_seconds": span_seconds,
+            "bucket_seconds": bucket_seconds,
+            "points": points,
+        }
+
     def write_alerts(self, alerts: List[Dict[str, Any]]) -> None:
         now = utc_now()
         with self._lock:

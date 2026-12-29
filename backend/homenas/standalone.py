@@ -201,6 +201,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v1/vpn/tailscale/status": "/api/vpn",
             "/api/v1/services": "/api/services",
             "/api/v1/alerts": "/api/alerts",
+            "/api/v1/history": "/api/history",
         }.get(path, path)
         if path == "/api/health":
             latest = self.app_runtime.collector.latest or {}
@@ -210,17 +211,28 @@ class Handler(BaseHTTPRequestHandler):
             if self.require_user():
                 self.write_json({"user": self.token_user()})
             return
+        if path == "/api/history":
+            if not self.require_user():
+                return
+            window = (query.get("window") or ["5m"])[0]
+            if window not in {"5m", "1h", "6h", "24h"}:
+                self.write_json({"detail": "window 必须是 5m、1h、6h 或 24h"}, 400)
+                return
+            self.write_json(self.app_runtime.db.chart_history(window))
+            return
         if path == "/api/overview":
             if not self.require_user():
                 return
             latest = self.app_runtime.collector.latest or {}
+            persisted = self.app_runtime.db.chart_history("5m")["points"]
             history = self.app_runtime.collector.state.history
+            fallback = [
+                {"timestamp": x.get("timestamp"), "cpu_percent": x.get("system", {}).get("cpu_percent"), "memory_percent": x.get("system", {}).get("memory", {}).get("percent"), "rx": x.get("network", {}).get("physical_rx_bytes_per_second"), "tx": x.get("network", {}).get("physical_tx_bytes_per_second"), "power_watts": x.get("power", {}).get("package_watts")}
+                for x in history
+            ]
             self.write_json({
                 **latest,
-                "history": [
-                    {"timestamp": x.get("timestamp"), "cpu_percent": x.get("system", {}).get("cpu_percent"), "memory_percent": x.get("system", {}).get("memory", {}).get("percent"), "rx": x.get("network", {}).get("physical_rx_bytes_per_second"), "tx": x.get("network", {}).get("physical_tx_bytes_per_second"), "power_watts": x.get("power", {}).get("package_watts")}
-                    for x in history
-                ],
+                "history": persisted if persisted else fallback,
             })
             return
         if path == "/api/power/daily":

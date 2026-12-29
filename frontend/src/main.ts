@@ -14,6 +14,9 @@
     mihomoControlResult: BannerState;
     mihomoDraftResult: BannerState;
     powerCostResult: BannerState;
+    chartWindow: string;
+    chartHistory: any[] | null;
+    chartHistoryWindow: string | null;
   } = {
     authenticated: false,
     page: "overview",
@@ -26,6 +29,9 @@
     mihomoControlResult: null,
     mihomoDraftResult: null,
     powerCostResult: null,
+    chartWindow: "5m",
+    chartHistory: null,
+    chartHistoryWindow: null,
   };
   const $ = (id: string) => document.getElementById(id) as HTMLElement;
   const esc = (value: any) => String(value ?? "Unavailable").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] || c));
@@ -101,6 +107,9 @@
     state.mihomoControlResult = null;
     state.mihomoDraftResult = null;
     state.powerCostResult = null;
+    state.chartWindow = "5m";
+    state.chartHistory = null;
+    state.chartHistoryWindow = null;
     loginView(true);
   }
   function metricCard(label: string, value: string, foot: string, color = "") { return `<article class="metric-card"><div class="metric-card-head"><div class="metric-label">${label}</div><span class="metric-spark ${color}" aria-hidden="true"></span></div><div class="metric-value ${color}">${value}</div><div class="metric-foot">${foot}</div></article>`; }
@@ -115,9 +124,22 @@
     return `<div class="core-tile"><div class="core-tile-head"><span>${label}</span><strong class="${color}">${value}</strong></div>${bar}</div>`;
   }
 
+  function chartWindowSwitcher(): string {
+    const opts: [string, string][] = [["5m", "5分钟"], ["1h", "1小时"], ["6h", "6小时"], ["24h", "24小时"]];
+    return `<div class="range-tabs" role="group" aria-label="时间范围">${opts.map(([key, label]) => `<button type="button" class="range-tab${state.chartWindow === key ? " active" : ""}" data-chart-window="${key}" aria-pressed="${state.chartWindow === key ? "true" : "false"}">${label}</button>`).join("")}</div>`;
+  }
+
+  function activeHistory(data: any): any[] {
+    if (state.chartWindow !== "5m" && state.chartHistoryWindow === state.chartWindow && Array.isArray(state.chartHistory)) {
+      return state.chartHistory;
+    }
+    return data.history || [];
+  }
+
   type ChartSeries = { key: string; label: string; color: string };
   function chart(history: any[], series: ChartSeries[], unit: string, wide = false) {
-    const rows = (history || []).slice(-36); const all = series.flatMap((item) => rows.map((row) => Number(row[item.key])).filter(Number.isFinite));
+    const rows = state.chartWindow === "5m" ? (history || []).slice(-60) : (history || []);
+    const all = series.flatMap((item) => rows.map((row) => Number(row[item.key])).filter(Number.isFinite));
     if (!all.length) return `<div class="empty">等待更多采样数据…</div>`;
     const width = wide ? 1200 : 720; const height = wide ? 200 : 200; const left = 58; const right = 18; const top = 16; const bottom = 28; const plotWidth = width - left - right; const plotHeight = height - top - bottom;
     const max = Math.max(1, ...all); const x = (index: number) => left + (rows.length <= 1 ? plotWidth / 2 : index * plotWidth / (rows.length - 1)); const y = (value: number) => top + plotHeight * (1 - value / max);
@@ -129,10 +151,14 @@
       if (segment.length) segments.push(segment);
       return segments.map((points) => `<polyline class="chart-line ${item.color}" vector-effect="non-scaling-stroke" points="${points.join(" ")}" />`).join("");
     }).join("");
+    const showSeconds = state.chartWindow === "5m";
     const formatTime = (value: any) => {
       if (!value) return "";
       const date = new Date(value);
-      return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      if (Number.isNaN(date.getTime())) return "";
+      return showSeconds
+        ? date.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" })
+        : date.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
     };
     const tickCount = Math.min(rows.length, wide ? 6 : 4);
     const tickIndices: number[] = [];
@@ -160,7 +186,7 @@
   function overview(data: any) {
     const s = data.system || {}; const memory = s.memory || {}; const filesystems = data.storage?.filesystems || []; const fs = filesystems.slice().sort((a: any, b: any) => Number(b.percent || 0) - Number(a.percent || 0))[0]; const network = data.network || {}; const battery = s.battery || {}; const power = data.power || {};
     const batteryValue = battery.available && battery.percent != null ? `${fixed(battery.percent, 0)}%` : "Unavailable"; const batteryFoot = battery.available ? (battery.charging ? "正在充电" : "电池供电") : "没有电池传感器";
-    return `<div class="page-grid"><div class="metrics-grid overview-metrics">${metricCard("CPU 使用率", percent(s.cpu_percent), `${s.per_cpu_percent?.length || 0} 个逻辑线程`, "accent")}${metricCard("内存", percent(memory.percent), `${bytes(memory.used_bytes)} / ${bytes(memory.total_bytes)}`, "blue")}${metricCard("CPU 温度", s.temperature_c == null ? "Unavailable" : `${fixed(s.temperature_c)}°C`, s.temperature_source ? `来源 ${s.temperature_source}` : "没有温度传感器", s.temperature_c >= 85 ? "warn" : "")}${metricCard("电池电量", batteryValue, batteryFoot, battery.available && battery.percent < 20 ? "warn" : "")}${metricCard("Package 功耗", power.package_watts != null ? `${fixed(power.package_watts, 2)} W` : "Unavailable", power.available ? "sysfs 能量计" : (power.reason || "无能量计"), "warn")}${metricCard("存储", fs ? percent(fs.percent) : "Unavailable", fs ? `${esc(fs.mountpoint)} · ${bytes(fs.free_bytes)} 可用` : "没有可用文件系统", fs?.percent >= 85 ? "warn" : "")}${metricCard("物理网卡", rate(network.physical_rx_bytes_per_second), `上传 ${rate(network.physical_tx_bytes_per_second)}`, "blue")}</div><div class="two-col"><section class="panel"><div class="panel-head"><div><h3>实时资源</h3><p>最近采样 · CPU 与内存均为 %</p></div><span class="status-pill ok"><i class="status-symbol" aria-hidden="true"></i><span>LIVE</span></span></div>${chart(data.history, [{ key: "cpu_percent", label: "CPU", color: "accent" }, { key: "memory_percent", label: "内存", color: "secondary" }], "%")}</section><section class="panel"><div class="panel-head"><div><h3>运行摘要</h3><p>采集器每 5 秒刷新</p></div></div><div class="data-list"><div class="data-row"><span>运行时间</span><strong>${duration(s.uptime_seconds)}</strong></div><div class="data-row"><span>系统负载</span><strong>${s.load_average?.length ? s.load_average.join(" / ") : "Unavailable"}</strong></div><div class="data-row"><span>TCP 连接</span><strong>${Object.values(network.tcp_connection_counts || {}).reduce((a: number, b: any) => a + Number(b || 0), 0) || "Unavailable"}</strong></div><div class="data-row"><span>电池状态</span><strong>${esc(batteryFoot)}</strong></div></div></section></div><div class="two-col"><section class="panel"><div class="panel-head"><div><h3>网络吞吐</h3><p>只汇总 physical 接口；单位自动换算为 B/s</p></div></div>${chart(data.history, [{ key: "rx", label: "下载", color: "accent" }, { key: "tx", label: "上传", color: "secondary" }], "B/s")}</section><section class="panel"><div class="panel-head"><div><h3>当前告警</h3><p>阈值告警自动去重</p></div></div>${alertList(data.alerts)}</section></div></div>`;
+    return `<div class="page-grid"><div class="metrics-grid overview-metrics">${metricCard("CPU 使用率", percent(s.cpu_percent), `${s.per_cpu_percent?.length || 0} 个逻辑线程`, "accent")}${metricCard("内存", percent(memory.percent), `${bytes(memory.used_bytes)} / ${bytes(memory.total_bytes)}`, "blue")}${metricCard("CPU 温度", s.temperature_c == null ? "Unavailable" : `${fixed(s.temperature_c)}°C`, s.temperature_source ? `来源 ${s.temperature_source}` : "没有温度传感器", s.temperature_c >= 85 ? "warn" : "")}${metricCard("电池电量", batteryValue, batteryFoot, battery.available && battery.percent < 20 ? "warn" : "")}${metricCard("Package 功耗", power.package_watts != null ? `${fixed(power.package_watts, 2)} W` : "Unavailable", power.available ? "sysfs 能量计" : (power.reason || "无能量计"), "warn")}${metricCard("存储", fs ? percent(fs.percent) : "Unavailable", fs ? `${esc(fs.mountpoint)} · ${bytes(fs.free_bytes)} 可用` : "没有可用文件系统", fs?.percent >= 85 ? "warn" : "")}${metricCard("物理网卡", rate(network.physical_rx_bytes_per_second), `上传 ${rate(network.physical_tx_bytes_per_second)}`, "blue")}</div><div class="two-col"><section class="panel"><div class="panel-head"><div><h3>实时资源</h3><p>来自 SQLite 历史 · CPU 与内存均为 %</p></div>${chartWindowSwitcher()}</div>${chart(activeHistory(data), [{ key: "cpu_percent", label: "CPU", color: "accent" }, { key: "memory_percent", label: "内存", color: "secondary" }], "%")}</section><section class="panel"><div class="panel-head"><div><h3>运行摘要</h3><p>采集器每 5 秒刷新</p></div></div><div class="data-list"><div class="data-row"><span>运行时间</span><strong>${duration(s.uptime_seconds)}</strong></div><div class="data-row"><span>系统负载</span><strong>${s.load_average?.length ? s.load_average.join(" / ") : "Unavailable"}</strong></div><div class="data-row"><span>TCP 连接</span><strong>${Object.values(network.tcp_connection_counts || {}).reduce((a: number, b: any) => a + Number(b || 0), 0) || "Unavailable"}</strong></div><div class="data-row"><span>电池状态</span><strong>${esc(batteryFoot)}</strong></div></div></section></div><div class="two-col"><section class="panel"><div class="panel-head"><div><h3>网络吞吐</h3><p>只汇总 physical 接口；单位自动换算为 B/s</p></div>${chartWindowSwitcher()}</div>${chart(activeHistory(data), [{ key: "rx", label: "下载", color: "accent" }, { key: "tx", label: "上传", color: "secondary" }], "B/s")}</section><section class="panel"><div class="panel-head"><div><h3>当前告警</h3><p>阈值告警自动去重</p></div></div>${alertList(data.alerts)}</section></div></div>`;
   }
 
   function systemPage(data: any) {
@@ -207,7 +233,7 @@
       : `<div class="notice">当前运行中的后端尚未返回分时三档外推明细；重启 HomeNAS 服务后自动启用「峰 5840h + 谷 2920h」与三档对比。</div>`;
     const costResultHtml = state.powerCostResult ? state.powerCostResult.html : "选择日期后查询一段时间的 Package 能耗和电费。";
     const costResultClass = state.powerCostResult ? state.powerCostResult.className : "notice";
-    return `<div class="page-grid"><div class="metrics-grid power-metrics">${metricCard("Package 实时功率", power.package_watts == null ? "Unavailable" : `${fixed(power.package_watts, 2)} W`, "CPU 封装功耗，不是整机插座功耗", "warn")}${metricCard("Package 累计能耗", power.package_energy_wh == null ? "Unavailable" : `${fixed(power.package_energy_wh, 2)} Wh`, power.package_energy_kwh == null ? "当前采集进程" : `${fixed(power.package_energy_kwh, 4)} kWh`, "accent")}${metricCard("今日 Package 累计", dailyValue, dailyFoot, "blue")}${metricCard("当前每小时电费", money(currentCost.cny_per_hour), `${currentBand} · ${currentRate == null ? "Unavailable" : `¥${fixed(currentRate, 3)} / kWh`}`, "blue")}${metricCard("年化 Package 电费", money(annualized.cny), annualizedFoot, "warn")}${metricCard("采集状态", esc(power.collector_status || "unavailable"), esc(power.source || "Unavailable"), power.available ? "accent" : "warn")}</div><div class="two-col-even"><section class="panel"><div class="panel-head"><div><h3>功耗监控</h3><p>Perf RAPL 持续子进程 · 按实际 perf 时间戳计算间隔</p></div>${pill(power.available ? "available" : "unavailable")}</div><div class="notice">${esc(power.reason || power.semantics || "暂无功耗数据")}<br><span class="metric-foot">${esc(cost.price_source || "上海市居民一户一表分时电价")} · 当前${esc(currentBand)} · 第${esc(selectedTier)}档</span></div><div class="data-list"><div class="data-row"><span>当前 Package 功耗</span><strong>${power.package_watts == null ? "Unavailable" : `${fixed(power.package_watts, 2)} W`}</strong></div><div class="data-row"><span>当前每日估算电费</span><strong>${money(currentCost.cny_per_day)}</strong></div><div class="data-row"><span>今日实际 Package 电费</span><strong>${money(dailyCost.cny)}</strong></div><div class="data-row"><span>年化计算窗口</span><strong>${esc(annualizedWindow)}</strong></div><div class="data-row"><span>采集源</span><strong>${esc(power.source)}</strong></div><div class="data-row"><span>PSys</span><strong>${power.psys_experimental ? "实验性指标，不代表插座功耗" : "Unavailable"}</strong></div></div></section><section class="panel"><div class="panel-head"><div><h3>时间段电费估算</h3><p>上海居民一户一表分时电价：峰 06:00–22:00，谷 22:00–06:00；按年度用电档位选择。</p></div></div><form id="power-cost-form" class="inline-form"><label>开始 <input id="power-cost-start" type="date" value="${esc(daily.day || "")}" /></label><label>结束 <input id="power-cost-end" type="date" value="${esc(daily.day || "")}" /></label><label>年度档位 <select id="power-cost-tier"><option value="1" ${selectedTier === 1 ? "selected" : ""}>一档（0–3120 kWh）</option><option value="2" ${selectedTier === 2 ? "selected" : ""}>二档（3120–4800 kWh）</option><option value="3" ${selectedTier === 3 ? "selected" : ""}>三档（>4800 kWh）</option></select></label><button class="primary-button button-small" type="submit">查询</button></form><div id="power-cost-result" class="${costResultClass}">${costResultHtml}</div></section></div><section class="panel"><div class="panel-head"><div><h3>一 / 二 / 三档年化对比</h3><p>均按上海居民分时结构外推（峰 06:00–22:00 共 5840h/年 + 谷 22:00–06:00 共 2920h/年）；预计全年 Package 能耗 ${annualized.package_kwh == null ? "Unavailable" : `${fixed(annualized.package_kwh, 2)} kWh`}。</p></div><span class="status-pill">${esc(annualized.method === "tou_weighted" ? "分时外推" : annualized.method === "tou_weighted_current_watts" ? "按当前功率分时" : "等待升级")}</span></div>${tierCompareHtml}</section><section class="panel"><div class="panel-head"><div><h3>功耗趋势</h3><p>单位：W；Package 单独展示，不与其他 domain 相加</p></div></div>${chart(data.history, [{ key: "power_watts", label: "Package", color: "warn" }], "W", true)}</section><section class="panel"><div class="panel-head"><div><h3>RAPL 能量域</h3><p>有效区间按 Joules / 3600 计算 Wh；Cores、GPU、DRAM、PSys 不直接相加</p></div></div><div class="table-wrap"><table class="wide-table"><thead><tr><th>Domain</th><th>状态</th><th>当前功率</th><th>累计 Joules</th><th>累计 Wh / kWh</th><th>采样间隔</th></tr></thead><tbody>${domains.map(([name, item]) => `<tr><td>${esc(name)}</td><td>${pill(item.available ? "available" : "unavailable")}</td><td>${item.watts == null ? "Unavailable" : `${fixed(item.watts, 2)} W`}</td><td>${item.energy_j == null ? "Unavailable" : energy(item.energy_j)}</td><td>${item.energy_wh == null ? "Unavailable" : `${fixed(item.energy_wh, 2)} Wh / ${fixed(item.energy_kwh, 4)} kWh`}</td><td>${item.elapsed_seconds == null ? "Unavailable" : `${fixed(item.elapsed_seconds, 3)} s`}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">等待 perf RAPL 采样</td></tr>`}</tbody></table></div></section></div>`;
+    return `<div class="page-grid"><div class="metrics-grid power-metrics">${metricCard("Package 实时功率", power.package_watts == null ? "Unavailable" : `${fixed(power.package_watts, 2)} W`, "CPU 封装功耗，不是整机插座功耗", "warn")}${metricCard("Package 累计能耗", power.package_energy_wh == null ? "Unavailable" : `${fixed(power.package_energy_wh, 2)} Wh`, power.package_energy_kwh == null ? "当前采集进程" : `${fixed(power.package_energy_kwh, 4)} kWh`, "accent")}${metricCard("今日 Package 累计", dailyValue, dailyFoot, "blue")}${metricCard("当前每小时电费", money(currentCost.cny_per_hour), `${currentBand} · ${currentRate == null ? "Unavailable" : `¥${fixed(currentRate, 3)} / kWh`}`, "blue")}${metricCard("年化 Package 电费", money(annualized.cny), annualizedFoot, "warn")}${metricCard("采集状态", esc(power.collector_status || "unavailable"), esc(power.source || "Unavailable"), power.available ? "accent" : "warn")}</div><div class="two-col-even"><section class="panel"><div class="panel-head"><div><h3>功耗监控</h3><p>Perf RAPL 持续子进程 · 按实际 perf 时间戳计算间隔</p></div>${pill(power.available ? "available" : "unavailable")}</div><div class="notice">${esc(power.reason || power.semantics || "暂无功耗数据")}<br><span class="metric-foot">${esc(cost.price_source || "上海市居民一户一表分时电价")} · 当前${esc(currentBand)} · 第${esc(selectedTier)}档</span></div><div class="data-list"><div class="data-row"><span>当前 Package 功耗</span><strong>${power.package_watts == null ? "Unavailable" : `${fixed(power.package_watts, 2)} W`}</strong></div><div class="data-row"><span>当前每日估算电费</span><strong>${money(currentCost.cny_per_day)}</strong></div><div class="data-row"><span>今日实际 Package 电费</span><strong>${money(dailyCost.cny)}</strong></div><div class="data-row"><span>年化计算窗口</span><strong>${esc(annualizedWindow)}</strong></div><div class="data-row"><span>采集源</span><strong>${esc(power.source)}</strong></div><div class="data-row"><span>PSys</span><strong>${power.psys_experimental ? "实验性指标，不代表插座功耗" : "Unavailable"}</strong></div></div></section><section class="panel"><div class="panel-head"><div><h3>时间段电费估算</h3><p>上海居民一户一表分时电价：峰 06:00–22:00，谷 22:00–06:00；按年度用电档位选择。</p></div></div><form id="power-cost-form" class="inline-form"><label>开始 <input id="power-cost-start" type="date" value="${esc(daily.day || "")}" /></label><label>结束 <input id="power-cost-end" type="date" value="${esc(daily.day || "")}" /></label><label>年度档位 <select id="power-cost-tier"><option value="1" ${selectedTier === 1 ? "selected" : ""}>一档（0–3120 kWh）</option><option value="2" ${selectedTier === 2 ? "selected" : ""}>二档（3120–4800 kWh）</option><option value="3" ${selectedTier === 3 ? "selected" : ""}>三档（>4800 kWh）</option></select></label><button class="primary-button button-small" type="submit">查询</button></form><div id="power-cost-result" class="${costResultClass}">${costResultHtml}</div></section></div><section class="panel"><div class="panel-head"><div><h3>一 / 二 / 三档年化对比</h3><p>均按上海居民分时结构外推（峰 06:00–22:00 共 5840h/年 + 谷 22:00–06:00 共 2920h/年）；预计全年 Package 能耗 ${annualized.package_kwh == null ? "Unavailable" : `${fixed(annualized.package_kwh, 2)} kWh`}。</p></div><span class="status-pill">${esc(annualized.method === "tou_weighted" ? "分时外推" : annualized.method === "tou_weighted_current_watts" ? "按当前功率分时" : "等待升级")}</span></div>${tierCompareHtml}</section><section class="panel"><div class="panel-head"><div><h3>功耗趋势</h3><p>单位：W；Package 单独展示，不与其他 domain 相加</p></div>${chartWindowSwitcher()}</div>${chart(activeHistory(data), [{ key: "power_watts", label: "Package", color: "warn" }], "W", true)}</section><section class="panel"><div class="panel-head"><div><h3>RAPL 能量域</h3><p>有效区间按 Joules / 3600 计算 Wh；Cores、GPU、DRAM、PSys 不直接相加</p></div></div><div class="table-wrap"><table class="wide-table"><thead><tr><th>Domain</th><th>状态</th><th>当前功率</th><th>累计 Joules</th><th>累计 Wh / kWh</th><th>采样间隔</th></tr></thead><tbody>${domains.map(([name, item]) => `<tr><td>${esc(name)}</td><td>${pill(item.available ? "available" : "unavailable")}</td><td>${item.watts == null ? "Unavailable" : `${fixed(item.watts, 2)} W`}</td><td>${item.energy_j == null ? "Unavailable" : energy(item.energy_j)}</td><td>${item.energy_wh == null ? "Unavailable" : `${fixed(item.energy_wh, 2)} Wh / ${fixed(item.energy_kwh, 4)} kWh`}</td><td>${item.elapsed_seconds == null ? "Unavailable" : `${fixed(item.elapsed_seconds, 3)} s`}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">等待 perf RAPL 采样</td></tr>`}</tbody></table></div></section></div>`;
   }
 
   function diskLocationTag(item: any): string {
@@ -268,6 +294,13 @@
 
   const titles: Record<string, string[]> = { overview: ["OVERVIEW", "总览", "先看整体健康，再处理需要注意的信号。"], system: ["SYSTEM", "系统", "确认主机身份、资源压力和高占用进程。"], power: ["POWER", "功耗", "以 Package 为主线，分开理解能耗与上海分时电价。"], storage: ["STORAGE", "存储", "先找空间压力，再核对文件系统与块设备状态。"], network: ["NETWORK", "网络", "观察物理吞吐和连接状态，不重复计算虚拟接口。"], vpn: ["VPN", "VPN", "在当前上下文里选择节点、检查转发并验证连通性。"], services: ["SERVICES", "服务", "查看服务资产、部署线索和健康状态。"], alerts: ["ALERTS", "告警", "按严重程度处理当前活动信号，并回到所属页面确认。"] };
   function bindPageActions() {
+    document.querySelectorAll<HTMLElement>("[data-chart-window]").forEach((button) => button.addEventListener("click", async () => {
+      const nextWindow = button.dataset.chartWindow || "5m";
+      if (state.chartWindow === nextWindow && (nextWindow === "5m" || state.chartHistoryWindow === nextWindow)) return;
+      state.chartWindow = nextWindow;
+      render();
+      if (nextWindow !== "5m") await loadChartHistory(nextWindow);
+    }));
     const costForm = document.getElementById("power-cost-form") as HTMLFormElement | null; const costResult = document.getElementById("power-cost-result");
     costForm?.addEventListener("submit", async (event) => {
       event.preventDefault(); if (!costResult) return;
@@ -344,7 +377,29 @@
   }
   function navigate(page: string) { state.page = page; closeMoreSheet(); syncNavigation(); render(); window.scrollTo({ top: 0, behavior: "auto" }); }
   function render() { if (!state.data) return; $("page-eyebrow").textContent = titles[state.page][0]; $("page-title").textContent = titles[state.page][1]; $("page-subtitle").textContent = titles[state.page][2]; $("page-content").innerHTML = pageContent(state.page, state.data); enhanceMobileTables(); const alertCount = String(state.data.alerts?.length || 0); $("nav-alert-count").textContent = alertCount; $("mobile-alert-count").textContent = alertCount; $("last-updated").textContent = state.data.timestamp ? `更新于 ${new Date(state.data.timestamp).toLocaleTimeString()}` : "等待采集…"; syncNavigation(); bindPageActions(); }
-  async function refresh() { try { state.data = await api("/api/overview"); render(); } catch (error: any) { if (state.authenticated) $("last-updated").textContent = error.message; } }
+  async function loadChartHistory(windowKey: string) {
+    try {
+      const result = await api(`/api/history?window=${encodeURIComponent(windowKey)}`);
+      if (state.chartWindow === windowKey && Array.isArray(result.points)) {
+        state.chartHistory = result.points;
+        state.chartHistoryWindow = windowKey;
+        render();
+      }
+    } catch {
+      // Keep existing chart points if backend does not support /api/history yet.
+    }
+  }
+  async function refresh() {
+    try {
+      state.data = await api("/api/overview");
+      if (state.chartWindow !== "5m") {
+        await loadChartHistory(state.chartWindow);
+      }
+      render();
+    } catch (error: any) {
+      if (state.authenticated) $("last-updated").textContent = error.message;
+    }
+  }
 
   $("login-form").addEventListener("submit", async (event) => { event.preventDefault(); $("login-error").textContent = ""; try { await api("/api/auth/login", { method: "POST", body: JSON.stringify({ username: ($("username") as HTMLInputElement).value, password: ($("password") as HTMLInputElement).value }) }); state.authenticated = true; loginView(false); await refresh(); } catch (error: any) { $("login-error").textContent = error.message; } });
   document.querySelectorAll<HTMLElement>("[data-page]").forEach((item) => item.addEventListener("click", () => navigate(item.dataset.page || "overview")));

@@ -134,10 +134,23 @@ def _snapshot(request: Request) -> Dict[str, Any]:
     return snapshot
 
 
+@app.get("/api/v1/history")
+@app.get("/api/history")
+async def chart_history(request: Request, window: str = "5m", user: str = Depends(current_user)) -> Dict[str, Any]:
+    if window not in {"5m", "1h", "6h", "24h"}:
+        raise HTTPException(status_code=400, detail="window 必须是 5m、1h、6h 或 24h")
+    return request.app.state.db.chart_history(window)
+
+
 @app.get("/api/overview")
 async def overview(request: Request, user: str = Depends(current_user)) -> Dict[str, Any]:
     snapshot = _snapshot(request)
+    persisted = request.app.state.db.chart_history("5m")["points"]
     history = request.app.state.collector.state.history
+    fallback = [
+        {"timestamp": item.get("timestamp"), "cpu_percent": item.get("system", {}).get("cpu_percent"), "memory_percent": item.get("system", {}).get("memory", {}).get("percent"), "rx": item.get("network", {}).get("physical_rx_bytes_per_second"), "tx": item.get("network", {}).get("physical_tx_bytes_per_second"), "power_watts": item.get("power", {}).get("package_watts")}
+        for item in history
+    ]
     return {
         "timestamp": snapshot["timestamp"],
         "system": snapshot["system"],
@@ -147,10 +160,7 @@ async def overview(request: Request, user: str = Depends(current_user)) -> Dict[
         "services": snapshot["services"],
         "vpn": snapshot["vpn"],
         "alerts": snapshot["alerts"],
-        "history": [
-            {"timestamp": item.get("timestamp"), "cpu_percent": item.get("system", {}).get("cpu_percent"), "memory_percent": item.get("system", {}).get("memory", {}).get("percent"), "rx": item.get("network", {}).get("physical_rx_bytes_per_second"), "tx": item.get("network", {}).get("physical_tx_bytes_per_second"), "power_watts": item.get("power", {}).get("package_watts")}
-            for item in history
-        ],
+        "history": persisted if persisted else fallback,
     }
 
 
