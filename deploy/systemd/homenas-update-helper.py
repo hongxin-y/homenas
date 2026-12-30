@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import socketserver
 import stat
 import subprocess
@@ -31,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 
 SOCKET_PATH = Path(os.getenv("HOMENAS_UPDATE_HELPER_SOCKET", "/run/homenas-update/update.sock"))
@@ -43,6 +44,7 @@ CONTROLLER = os.getenv("HOMENAS_MIHOMO_CONTROLLER", "http://127.0.0.1:9090").rst
 SECRET_FILE = os.getenv("HOMENAS_MIHOMO_SECRET_FILE", "").strip()
 SERVICE_NAME = os.getenv("HOMENAS_MIHOMO_SERVICE", "mihomo.service")
 API_USER = os.getenv("HOMENAS_API_USER", "hongxin")
+UPDATE_PROXY = os.getenv("HOMENAS_UPDATE_PROXY", "http://127.0.0.1:7897").strip()
 
 ALLOWED_API_PREFIX = "https://api.github.com/repos/MetaCubeX/mihomo/releases"
 ALLOWED_DOWNLOAD_PREFIX = "https://github.com/MetaCubeX/mihomo/releases/download/"
@@ -135,12 +137,24 @@ def _status() -> Dict[str, Any]:
     }
 
 
+def _proxy_opener():
+    if UPDATE_PROXY:
+        try:
+            from urllib.parse import urlsplit
+            parsed = urlsplit(UPDATE_PROXY)
+            with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 7897), timeout=0.2):
+                return build_opener(ProxyHandler({"http": UPDATE_PROXY, "https": UPDATE_PROXY}))
+        except OSError:
+            pass
+    return build_opener()
+
+
 def _http_json(url: str, timeout: float = 15.0) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     if not url.startswith(ALLOWED_API_PREFIX):
         return None, "不允许的 API 地址"
     req = Request(url, headers={"User-Agent": "HomeNAS-UpdateHelper/1.0", "Accept": "application/vnd.github+json"})
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with _proxy_opener().open(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return (data if isinstance(data, dict) else {}), None
     except (OSError, HTTPError, URLError, ValueError, UnicodeDecodeError) as exc:
@@ -261,7 +275,7 @@ def update_mihomo(target_version: Optional[str]) -> Dict[str, Any]:
             started_dl = time.monotonic()
             last_report = started_dl
             try:
-                with urlopen(req, timeout=60) as resp, open(gz_path, "wb") as out:
+                with _proxy_opener().open(req, timeout=90) as resp, open(gz_path, "wb") as out:
                     header_len = int(resp.headers.get("Content-Length") or 0) or asset_size
                     while True:
                         chunk = resp.read(65536)
@@ -275,7 +289,7 @@ def update_mihomo(target_version: Optional[str]) -> Dict[str, Any]:
                         hasher.update(chunk)
                         out.write(chunk)
                         now_dl = time.monotonic()
-                        if now_dl - last_report >= 0.25:
+                        if now_dl - last_report >= 0.15:
                             elapsed = max(0.05, now_dl - started_dl)
                             pct = round(total * 100.0 / header_len, 1) if header_len else None
                             _set_job(downloaded_bytes=total, total_bytes=header_len, percent=pct, speed_bps=total / elapsed)

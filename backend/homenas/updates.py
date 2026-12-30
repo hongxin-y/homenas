@@ -14,21 +14,24 @@ import os
 import re
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
-from .config import PROJECT_ROOT
+from .config import PROJECT_ROOT, RUNTIME_DIR
 from .integrations import EXTERNAL_PROBES, fixed_command
 
 
 UPDATE_MUTATIONS_ENABLED = os.getenv("HOMENAS_ENABLE_UPDATE_MUTATIONS", "0") == "1"
 UPDATE_HELPER_SOCKET = os.getenv("HOMENAS_UPDATE_HELPER_SOCKET", "").strip()
+UPDATE_PROXY = os.getenv("HOMENAS_UPDATE_PROXY", "http://127.0.0.1:7897").strip()
 MIHOMO_RELEASE_URL = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
 TAILSCALE_STABLE_URL = "https://pkgs.tailscale.com/stable/?mode=json"
 CHECK_CACHE_TTL_SECONDS = 300.0
+DISK_CACHE_PATH = RUNTIME_DIR / "updates-cache.json"
 _TAG_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+._a-zA-Z0-9]{0,32})?$")
 _SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
@@ -57,7 +60,21 @@ def is_newer_version(latest: Optional[str], current: Optional[str]) -> Optional[
     return lat > cur
 
 
-def _http_json(url: str, timeout: float = 6.0) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+def _proxy_reachable() -> Optional[str]:
+    if not UPDATE_PROXY:
+        return None
+    try:
+        from urllib.parse import urlsplit
+        parsed = urlsplit(UPDATE_PROXY)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 7897
+        with socket.create_connection((host, port), timeout=0.2):
+            return UPDATE_PROXY
+    except OSError:
+        return None
+
+
+def _http_json(url: str, timeout: float = 8.0) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     req = Request(
         url,
         headers={
@@ -66,12 +83,22 @@ def _http_json(url: str, timeout: float = 6.0) -> Tuple[Optional[Dict[str, Any]]
         },
         method="GET",
     )
+    proxy = _proxy_reachable()
+    opener = build_opener(ProxyHandler({"http": proxy, "https": proxy})) if proxy else build_opener()
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             parsed = json.loads(raw) if raw else {}
             return (parsed if isinstance(parsed, dict) else {}), None
     except (OSError, HTTPError, URLError, ValueError, UnicodeDecodeError) as exc:
+        if proxy:
+            try:
+                with urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8")
+                    parsed = json.loads(raw) if raw else {}
+                    return (parsed if isinstance(parsed, dict) else {}), None
+            except (OSError, HTTPError, URLError, ValueError, UnicodeDecodeError) as exc2:
+                return None, str(exc2)
         return None, str(exc)
 
 
@@ -201,8 +228,26 @@ def _helper_status() -> Dict[str, Any]:
     }
 
 
+def _load_disk_cache() -> Optional[Dict[str, Any]]:
+    try:
+        if DISK_CACHE_PATH.is_file():
+            data = json.loads(DISK_CACHE_PATH.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        pass
+    return None
+
+
+def _save_disk_cache(payload: Dict[str, Any]) -> None:
+    try:
+        DISK_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DISK_CACHE_PATH.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def check_updates(force: bool = False) -> Dict[str, Any]:
-    """Check local versions and (when EXTERNAL_PROBES=1) upstream releases."""
+    """Check local versions and (when EXTERNAL_PROBES=1) upstream releases in parallel."""
     global _CHECK_CACHE
     now_mono = time.monotonic()
     with _CACHE_LOCK:
@@ -211,37 +256,59 @@ def check_updates(force: bool = False) -> Dict[str, Any]:
             cached["cached"] = True
             cached["helper"] = _helper_status()
             return cached
+        if not force and _CHECK_CACHE is None:
+            disk = _load_disk_cache()
+            if disk is not None:
+                _CHECK_CACHE = (now_mono, disk)
+                disk_copy = dict(disk)
+                disk_copy["cached"] = True
+                disk_copy["helper"] = _helper_status()
+                return disk_copy
 
-    mihomo_cur, mihomo_src = _local_mihomo_version()
-    tailscale_cur, tailscale_src = _local_tailscale_version()
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        f_mihomo_cur = pool.submit(_local_mihomo_version)
+        f_ts_cur = pool.submit(_local_tailscale_version)
+        f_seafile = pool.submit(_local_seafile_image)
+        f_homenas = pool.submit(_local_homenas_version)
+        f_helper = pool.submit(_helper_status)
+        if EXTERNAL_PROBES:
+            f_gh = pool.submit(_http_json, MIHOMO_RELEASE_URL, 8.0)
+            f_ts = pool.submit(_http_json, TAILSCALE_STABLE_URL, 8.0)
+        else:
+            f_gh = None
+            f_ts = None
 
-    mihomo_latest: Optional[str] = None
-    mihomo_published: Optional[str] = None
-    mihomo_notes: Optional[str] = None
-    mihomo_asset: Optional[Dict[str, Any]] = None
-    mihomo_err: Optional[str] = None
+        mihomo_cur, mihomo_src = f_mihomo_cur.result()
+        tailscale_cur, tailscale_src = f_ts_cur.result()
+        seafile_item = f_seafile.result()
+        homenas_item = f_homenas.result()
+        helper = f_helper.result()
 
-    tailscale_latest: Optional[str] = None
-    tailscale_err: Optional[str] = None
+        mihomo_latest: Optional[str] = None
+        mihomo_published: Optional[str] = None
+        mihomo_notes: Optional[str] = None
+        mihomo_asset: Optional[Dict[str, Any]] = None
+        mihomo_err: Optional[str] = None
+        tailscale_latest: Optional[str] = None
+        tailscale_err: Optional[str] = None
 
-    if EXTERNAL_PROBES:
-        rel, mihomo_err = _http_json(MIHOMO_RELEASE_URL, timeout=6.0)
-        if rel:
-            mihomo_latest = str(rel.get("tag_name") or "").strip() or None
-            mihomo_published = str(rel.get("published_at") or "").strip() or None
-            body = str(rel.get("body") or "").strip()
-            mihomo_notes = body[:1200] if body else None
-            mihomo_asset = select_mihomo_amd64_asset(rel)
-        ts_rel, tailscale_err = _http_json(TAILSCALE_STABLE_URL, timeout=6.0)
-        if ts_rel:
-            tailscale_latest = str(ts_rel.get("TarballVersion") or ts_rel.get("Version") or "").strip() or None
-    else:
-        mihomo_err = "外部探测未启用（HOMENAS_ENABLE_EXTERNAL_PROBES=0）"
-        tailscale_err = mihomo_err
+        if f_gh is not None and f_ts is not None:
+            rel, mihomo_err = f_gh.result()
+            if rel:
+                mihomo_latest = str(rel.get("tag_name") or "").strip() or None
+                mihomo_published = str(rel.get("published_at") or "").strip() or None
+                body = str(rel.get("body") or "").strip()
+                mihomo_notes = body[:1200] if body else None
+                mihomo_asset = select_mihomo_amd64_asset(rel)
+            ts_rel, tailscale_err = f_ts.result()
+            if ts_rel:
+                tailscale_latest = str(ts_rel.get("TarballVersion") or ts_rel.get("Version") or "").strip() or None
+        else:
+            mihomo_err = "外部探测未启用（HOMENAS_ENABLE_EXTERNAL_PROBES=0）"
+            tailscale_err = mihomo_err
 
     mihomo_has_update = is_newer_version(mihomo_latest, mihomo_cur)
     tailscale_has_update = is_newer_version(tailscale_latest, tailscale_cur)
-    helper = _helper_status()
 
     items: List[Dict[str, Any]] = [
         {
@@ -279,8 +346,8 @@ def check_updates(force: bool = False) -> Dict[str, Any]:
             "detail": tailscale_err or tailscale_src,
             "can_apply": False,
         },
-        _local_seafile_image(),
-        _local_homenas_version(),
+        seafile_item,
+        homenas_item,
     ]
 
     payload: Dict[str, Any] = {
@@ -292,6 +359,7 @@ def check_updates(force: bool = False) -> Dict[str, Any]:
     }
     with _CACHE_LOCK:
         _CHECK_CACHE = (now_mono, payload)
+    _save_disk_cache(payload)
     return payload
 
 

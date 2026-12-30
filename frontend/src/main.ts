@@ -51,7 +51,7 @@
   };
   const $ = (id: string) => document.getElementById(id) as HTMLElement;
   const esc = (value: any) => String(value ?? "Unavailable").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] || c));
-  const finite = (value: any) => Number.isFinite(Number(value));
+  const finite = (value: any) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value));
   const bytes = (value: any) => {
     if (!finite(value)) return "Unavailable";
     let n = Number(value); const units = ["B", "KiB", "MiB", "GiB", "TiB"]; let i = 0;
@@ -396,23 +396,25 @@
       ["restarting", "重启与健康检查"],
     ];
     const currentStep = Number(job.step || 0);
-    const pct = finite(job.percent) ? Math.min(100, Math.max(0, Number(job.percent))) : (job.done && job.ok ? 100 : Math.min(95, Math.round((currentStep / 6) * 100)));
-    const dlInfo = job.stage === "downloading" && job.downloaded_bytes
-      ? `${bytes(job.downloaded_bytes)}${job.total_bytes ? ` / ${bytes(job.total_bytes)}` : ""}${finite(job.percent) ? ` (${fixed(job.percent, 1)}%)` : ""}${finite(job.speed_bps) ? ` · ${rate(job.speed_bps)}` : ""}`
-      : (finite(job.percent) && job.done && job.ok ? "100%" : "");
+    const installPct = job.done && job.ok ? 100 : Math.min(100, Math.max(8, Math.round((currentStep / 6) * 100)));
+    const dlPct = finite(job.percent) ? Math.min(100, Math.max(0, Number(job.percent))) : (currentStep > 2 ? 100 : 0);
+    const dlText = job.downloaded_bytes
+      ? `${bytes(job.downloaded_bytes)}${job.total_bytes ? ` / ${bytes(job.total_bytes)}` : ""} · ${fixed(dlPct, 1)}%${finite(job.speed_bps) && job.stage === "downloading" ? ` · ${rate(job.speed_bps)}` : ""}`
+      : (job.stage === "downloading" ? "连接下载源…" : currentStep > 2 ? "已完成下载" : "等待下载");
     const statusBadge = job.running
       ? `<span class="status-pill"><i class="status-symbol" aria-hidden="true"></i><span>步骤 ${currentStep} / 6</span></span>`
       : job.ok
         ? `<span class="status-pill ok"><i class="status-symbol" aria-hidden="true"></i><span>更新完成</span></span>`
         : `<span class="status-pill bad"><i class="status-symbol" aria-hidden="true"></i><span>${job.stage === "rolled_back" ? "已自动回滚" : "更新失败"}</span></span>`;
-    const stepItems = steps.map(([key, label], idx) => {
+    const stepItems = steps.map(([_key, label], idx) => {
       const stepNum = idx + 1;
       const cls = job.done
         ? (job.ok ? "done" : (stepNum < currentStep ? "done" : stepNum === currentStep ? "fail" : ""))
         : (stepNum < currentStep ? "done" : stepNum === currentStep ? "active" : "");
       return `<li class="upd-step ${cls}"><span class="upd-step-num">${stepNum}</span><span>${esc(label)}</span></li>`;
     }).join("");
-    return `<div class="upd-progress"><div class="upd-progress-head"><strong>${esc(job.message || "处理中…")}</strong><div class="upd-progress-meta">${dlInfo ? `<span class="metric-foot">${esc(dlInfo)}</span>` : ""}${statusBadge}</div></div><span class="meter-track"><i class="${job.done && !job.ok ? "warn" : job.done && job.ok ? "accent" : "blue"}" style="width:${pct}%"></i></span><ol class="upd-steps">${stepItems}</ol></div>`;
+    const barColor = job.done && !job.ok ? "warn" : job.done && job.ok ? "accent" : "blue";
+    return `<div class="upd-progress"><div class="upd-progress-head"><strong>${esc(job.message || "处理中…")}</strong>${statusBadge}</div><div class="upd-bar-row"><div class="upd-bar-label"><span>下载进度</span><span>${esc(dlText)}</span></div><span class="meter-track upd-track"><i class="blue" style="width:${dlPct}%"></i></span></div><div class="upd-bar-row"><div class="upd-bar-label"><span>安装总进度</span><span>步骤 ${currentStep} / 6 · ${installPct}%</span></div><span class="meter-track upd-track"><i class="${barColor}" style="width:${installPct}%"></i></span></div><ol class="upd-steps">${stepItems}</ol></div>`;
   }
 
   function updatesPage() {
