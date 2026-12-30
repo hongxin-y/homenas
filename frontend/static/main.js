@@ -431,7 +431,11 @@
         ];
         const currentStep = Number(job.step || 0);
         const installPct = job.done && job.ok ? 100 : Math.min(100, Math.max(8, Math.round((currentStep / 6) * 100)));
-        const dlPct = finite(job.percent) ? Math.min(100, Math.max(0, Number(job.percent))) : (currentStep > 2 ? 100 : 0);
+        const dlPct = finite(job.percent)
+            ? Math.min(100, Math.max(0, Number(job.percent)))
+            : (finite(job.downloaded_bytes) && finite(job.total_bytes) && Number(job.total_bytes) > 0
+                ? Math.min(100, Math.round((Number(job.downloaded_bytes) * 1000) / Number(job.total_bytes)) / 10)
+                : (currentStep > 2 ? 100 : 0));
         const dlText = job.downloaded_bytes
             ? `${bytes(job.downloaded_bytes)}${job.total_bytes ? ` / ${bytes(job.total_bytes)}` : ""} · ${fixed(dlPct, 1)}%${finite(job.speed_bps) && job.stage === "downloading" ? ` · ${rate(job.speed_bps)}` : ""}`
             : (job.stage === "downloading" ? "连接下载源…" : currentStep > 2 ? "已完成下载" : "等待下载");

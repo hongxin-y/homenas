@@ -549,7 +549,9 @@ def _apt_download_deb(pkg_spec: str, dest_dir: Path, env: Dict[str, str], report
             debs = list(dest_dir.glob("*.deb*"))
             cur_bytes = sum(p.stat().st_size for p in debs if p.is_file())
             elapsed = max(0.1, time.monotonic() - started)
-            _set_job(downloaded_bytes=cur_bytes, speed_bps=int(cur_bytes / elapsed))
+            total_b = _get_job().get("total_bytes")
+            pct = round(min(100.0, (cur_bytes * 100.0) / total_b), 1) if total_b and total_b > 0 else None
+            _set_job(downloaded_bytes=cur_bytes, percent=pct, speed_bps=int(cur_bytes / elapsed))
         time.sleep(0.25)
     _, stderr = proc.communicate()
     if proc.returncode != 0:
