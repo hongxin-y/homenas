@@ -17,7 +17,7 @@ from .config import ADMIN_PASSWORD, DB_PATH, ELECTRICITY_PRICE_CNY_PER_KWH, ELEC
 from .db import Database
 from .integrations import mihomo_rule_draft, mihomo_rule_toggle, mihomo_rules_apply, ping_target, select_mihomo_proxy
 from .power_cost import parse_period, period_cost, shanghai_tariff
-from .updates import apply_mihomo_update, check_updates, rollback_mihomo_update
+from .updates import apply_mihomo_update, check_updates, get_mihomo_update_progress, rollback_mihomo_update
 
 
 class LoginRequest(BaseModel):
@@ -232,6 +232,11 @@ async def download_app(artifact_id: str, request: Request, user: str = Depends(c
 @app.get("/api/updates")
 async def get_updates(request: Request, force: bool = False, user: str = Depends(current_user)) -> Dict[str, Any]:
     return await asyncio.to_thread(check_updates, force)
+
+
+@app.get("/api/updates/mihomo/progress")
+async def get_mihomo_progress(request: Request, user: str = Depends(current_user)) -> Dict[str, Any]:
+    return await asyncio.to_thread(get_mihomo_update_progress)
 
 
 @app.post("/api/updates/check")

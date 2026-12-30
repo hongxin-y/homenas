@@ -324,6 +324,21 @@ tbody tr.tier-selected .status-pill { margin-left: 6px; vertical-align: middle; 
 .app-card .data-list { margin-top: 0; }
 .app-actions { margin-top: auto; padding-top: 4px; }
 .app-link-btn { text-decoration: none; }
+
+/* Update download & install progress */
+.upd-progress { display: grid; gap: 10px; padding: 14px 16px; background: var(--surface-muted); border: 1px solid var(--line); border-radius: 10px; }
+.upd-progress-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.upd-progress-head strong { font-size: 13px; color: var(--ink); }
+.upd-progress-meta { display: flex; align-items: center; gap: 10px; font-variant-numeric: tabular-nums; }
+.upd-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 8px; list-style: none; margin: 2px 0 0; padding: 0; }
+.upd-step { display: flex; align-items: center; gap: 7px; padding: 6px 8px; color: var(--quiet); background: var(--surface); border: 1px solid var(--line); border-radius: 7px; font-size: 11px; font-weight: 500; }
+.upd-step-num { display: grid; place-items: center; width: 18px; height: 18px; flex: 0 0 auto; border-radius: 999px; background: var(--surface-muted); font-size: 10px; font-weight: 700; }
+.upd-step.active { color: var(--info); border-color: #b7cae6; background: var(--info-wash); font-weight: 600; }
+.upd-step.active .upd-step-num { color: #fff; background: var(--info); }
+.upd-step.done { color: var(--success); border-color: #b8dfd1; background: var(--success-wash); }
+.upd-step.done .upd-step-num { color: #fff; background: var(--success); }
+.upd-step.fail { color: var(--danger); border-color: #e7b6b6; background: var(--danger-wash); }
+.upd-step.fail .upd-step-num { color: #fff; background: var(--danger); }
 .rule-payload { max-width: clamp(240px, 30vw, 560px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .compact-table { max-height: 380px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; padding: 0 8px; background: var(--surface-muted); }
 .compact-table table { font-size: 12px; }

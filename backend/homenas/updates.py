@@ -326,8 +326,19 @@ def apply_mihomo_update(target_version: Optional[str] = None) -> Dict[str, Any]:
     tag = str(target_version or "").strip()
     if tag and not _TAG_RE.match(tag):
         return {"ok": False, "status": "invalid-version", "detail": "版本号格式无效"}
-    res = _call_update_helper({"action": "update_mihomo", "target_version": tag or None}, timeout=120.0)
+    res = _call_update_helper({"action": "start_update_mihomo", "target_version": tag or None}, timeout=10.0)
     if res.get("ok"):
+        with _CACHE_LOCK:
+            global _CHECK_CACHE
+            _CHECK_CACHE = None
+    return res
+
+
+def get_mihomo_update_progress() -> Dict[str, Any]:
+    if not UPDATE_MUTATIONS_ENABLED or not UPDATE_HELPER_SOCKET:
+        return {"ok": False, "status": "read-only", "detail": "更新执行未启用"}
+    res = _call_update_helper({"action": "status"}, timeout=5.0)
+    if res.get("ok") and res.get("job", {}).get("done") and res.get("job", {}).get("ok"):
         with _CACHE_LOCK:
             global _CHECK_CACHE
             _CHECK_CACHE = None

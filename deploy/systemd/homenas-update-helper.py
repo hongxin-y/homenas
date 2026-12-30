@@ -55,6 +55,35 @@ ASSET_PATTERNS = [
 ]
 MAX_DOWNLOAD_BYTES = 120 * 1024 * 1024
 _UPDATE_LOCK = threading.Lock()
+_JOB_LOCK = threading.Lock()
+_JOB: Dict[str, Any] = {
+    "running": False,
+    "done": False,
+    "ok": None,
+    "stage": "idle",
+    "step": 0,
+    "total_steps": 6,
+    "message": "",
+    "downloaded_bytes": 0,
+    "total_bytes": None,
+    "percent": None,
+    "speed_bps": None,
+    "target_version": None,
+    "detail": None,
+    "updated_at": None,
+}
+
+
+def _set_job(**fields: Any) -> Dict[str, Any]:
+    with _JOB_LOCK:
+        _JOB.update(fields)
+        _JOB["updated_at"] = datetime.now(timezone.utc).isoformat()
+        return dict(_JOB)
+
+
+def _get_job() -> Dict[str, Any]:
+    with _JOB_LOCK:
+        return dict(_JOB)
 
 
 def _secret() -> str:
@@ -102,6 +131,7 @@ def _status() -> Dict[str, Any]:
         "has_backup": bak.is_file(),
         "backup_version": meta.get("version"),
         "backup_at": meta.get("backed_up_at"),
+        "job": _get_job(),
     }
 
 
@@ -172,77 +202,125 @@ def _restart_and_verify(timeout_s: float = 12.0) -> Tuple[bool, str]:
 
 def update_mihomo(target_version: Optional[str]) -> Dict[str, Any]:
     with _UPDATE_LOCK:
+        _set_job(
+            running=True, done=False, ok=None, stage="fetch_release", step=1, total_steps=6,
+            message="正在获取官方 Release 信息…", downloaded_bytes=0, total_bytes=None,
+            percent=None, speed_bps=None, target_version=target_version, detail=None,
+        )
         if TARGET_BIN.is_symlink() or not TARGET_BIN.is_file():
-            return {"ok": False, "status": "target-unavailable", "detail": f"目标二进制不可用: {TARGET_BIN}"}
+            detail = f"目标二进制不可用: {TARGET_BIN}"
+            _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+            return {"ok": False, "status": "target-unavailable", "detail": detail}
         if target_version and not TAG_RE.match(target_version):
-            return {"ok": False, "status": "invalid-version", "detail": "目标版本号格式无效"}
+            detail = "目标版本号格式无效"
+            _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+            return {"ok": False, "status": "invalid-version", "detail": detail}
 
         api_url = f"{ALLOWED_API_PREFIX}/tags/{target_version}" if target_version else f"{ALLOWED_API_PREFIX}/latest"
         release, err = _http_json(api_url)
         if not release:
-            return {"ok": False, "status": "release-fetch-failed", "detail": f"获取 Release 失败: {err}"}
+            detail = f"获取 Release 失败: {err}"
+            _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+            return {"ok": False, "status": "release-fetch-failed", "detail": detail}
         tag = str(release.get("tag_name") or "").strip()
         if not TAG_RE.match(tag):
-            return {"ok": False, "status": "invalid-release", "detail": "Release tag 无效"}
+            detail = "Release tag 无效"
+            _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+            return {"ok": False, "status": "invalid-release", "detail": detail}
 
         cur_ver = _current_binary_version()
         if cur_ver == tag:
-            return {"ok": True, "status": "up-to-date", "version": tag, "detail": f"当前已是 {tag}，无需更新"}
+            detail = f"当前已是 {tag}，无需更新"
+            _set_job(running=False, done=True, ok=True, stage="succeeded", step=6, percent=100.0, message=detail, detail=detail)
+            return {"ok": True, "status": "up-to-date", "version": tag, "detail": detail}
 
         asset = _pick_asset(release)
         if not asset:
-            return {"ok": False, "status": "asset-missing", "detail": "未找到适配的 linux-amd64 安装包"}
+            detail = "未找到适配的 linux-amd64 安装包"
+            _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+            return {"ok": False, "status": "asset-missing", "detail": detail}
         expected_sha = _extract_sha256(asset)
         if not expected_sha:
-            return {"ok": False, "status": "digest-missing", "detail": "Release 未提供 SHA256 摘要，出于安全拒绝更新"}
+            detail = "Release 未提供 SHA256 摘要，出于安全拒绝更新"
+            _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+            return {"ok": False, "status": "digest-missing", "detail": detail}
 
         download_url = str(asset["browser_download_url"])
+        asset_size = int(asset.get("size") or 0) or None
+        _set_job(
+            stage="downloading", step=2, target_version=tag,
+            message=f"正在下载 {asset.get('name')}…",
+            downloaded_bytes=0, total_bytes=asset_size, percent=0.0 if asset_size else None, speed_bps=0.0,
+        )
         with tempfile.TemporaryDirectory(prefix="homenas-mihomo-upd-") as tmpdir:
             gz_path = Path(tmpdir) / "mihomo.gz"
             bin_path = Path(tmpdir) / "mihomo"
             req = Request(download_url, headers={"User-Agent": "HomeNAS-UpdateHelper/1.0"})
             hasher = hashlib.sha256()
             total = 0
+            started_dl = time.monotonic()
+            last_report = started_dl
             try:
                 with urlopen(req, timeout=60) as resp, open(gz_path, "wb") as out:
+                    header_len = int(resp.headers.get("Content-Length") or 0) or asset_size
                     while True:
                         chunk = resp.read(65536)
                         if not chunk:
                             break
                         total += len(chunk)
                         if total > MAX_DOWNLOAD_BYTES:
-                            return {"ok": False, "status": "download-too-large", "detail": "下载包体积超出限制"}
+                            detail = "下载包体积超出限制"
+                            _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+                            return {"ok": False, "status": "download-too-large", "detail": detail}
                         hasher.update(chunk)
                         out.write(chunk)
+                        now_dl = time.monotonic()
+                        if now_dl - last_report >= 0.25:
+                            elapsed = max(0.05, now_dl - started_dl)
+                            pct = round(total * 100.0 / header_len, 1) if header_len else None
+                            _set_job(downloaded_bytes=total, total_bytes=header_len, percent=pct, speed_bps=total / elapsed)
+                            last_report = now_dl
             except (OSError, HTTPError, URLError) as exc:
-                return {"ok": False, "status": "download-failed", "detail": f"下载失败: {exc}"}
+                detail = f"下载失败: {exc}"
+                _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+                return {"ok": False, "status": "download-failed", "detail": detail}
 
+            _set_job(
+                stage="verifying", step=3, message="正在校验 SHA256 与可执行文件…",
+                downloaded_bytes=total, total_bytes=total, percent=100.0,
+            )
             actual_sha = hasher.hexdigest().lower()
             if actual_sha != expected_sha:
-                return {"ok": False, "status": "checksum-mismatch", "detail": "SHA256 校验失败，已中止更新"}
+                detail = "SHA256 校验失败，已中止更新"
+                _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+                return {"ok": False, "status": "checksum-mismatch", "detail": detail}
 
             try:
                 with gzip.open(gz_path, "rb") as gz_in, open(bin_path, "wb") as bin_out:
                     shutil.copyfileobj(gz_in, bin_out)
                 os.chmod(bin_path, 0o755)
             except (OSError, EOFError) as exc:
-                return {"ok": False, "status": "extract-failed", "detail": f"解压失败: {exc}"}
+                detail = f"解压失败: {exc}"
+                _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+                return {"ok": False, "status": "extract-failed", "detail": detail}
 
             magic = bin_path.read_bytes()[:4]
             if magic != b"\x7fELF":
-                return {"ok": False, "status": "invalid-binary", "detail": "解压产物不是有效的 Linux ELF 可执行文件"}
+                detail = "解压产物不是有效的 Linux ELF 可执行文件"
+                _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+                return {"ok": False, "status": "invalid-binary", "detail": detail}
 
+            _set_job(stage="testing", step=4, message="正在用新版本预检现有配置 (mihomo -t)…")
             test_proc = subprocess.run(
                 [str(bin_path), "-t", "-d", str(CONFIG_DIR), "-f", str(CONFIG_PATH)],
                 capture_output=True, text=True, timeout=15, check=False,
             )
             if test_proc.returncode != 0:
-                return {
-                    "ok": False,
-                    "status": "config-test-failed",
-                    "detail": f"新版本配置预检失败，已取消替换: {(test_proc.stderr or test_proc.stdout).strip()[:240]}",
-                }
+                detail = f"新版本配置预检失败，已取消替换: {(test_proc.stderr or test_proc.stdout).strip()[:240]}"
+                _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+                return {"ok": False, "status": "config-test-failed", "detail": detail}
 
+            _set_job(stage="installing", step=5, message="正在备份旧版并原子替换二进制…")
             BACKUP_DIR.mkdir(parents=True, exist_ok=True)
             _atomic_install(TARGET_BIN, _backup_bin_path(), mode=0o755)
             _backup_meta_path().write_text(
@@ -250,26 +328,54 @@ def update_mihomo(target_version: Optional[str]) -> Dict[str, Any]:
                 encoding="utf-8",
             )
 
+            _set_job(stage="restarting", step=6, message="正在重启 mihomo.service 并等待健康检查…")
             _atomic_install(bin_path, TARGET_BIN, mode=0o755)
             ok, health_err = _restart_and_verify()
             if not ok:
                 _atomic_install(_backup_bin_path(), TARGET_BIN, mode=0o755)
                 rb_ok, rb_err = _restart_and_verify()
-                return {
-                    "ok": False,
-                    "status": "rolled-back",
-                    "detail": f"新版健康检查失败（{health_err}），已自动回滚到 {cur_ver or '上一版本'}"
-                    + ("" if rb_ok else f"（注意：回滚后健康检查异常: {rb_err}）"),
-                }
+                detail = (
+                    f"新版健康检查失败（{health_err}），已自动回滚到 {cur_ver or '上一版本'}"
+                    + ("" if rb_ok else f"（注意：回滚后健康检查异常: {rb_err}）")
+                )
+                _set_job(running=False, done=True, ok=False, stage="rolled_back", message=detail, detail=detail)
+                return {"ok": False, "status": "rolled-back", "detail": detail}
 
+        detail = f"Mihomo 已更新至 {tag}，SHA256 与健康检查均通过"
+        _set_job(running=False, done=True, ok=True, stage="succeeded", step=6, percent=100.0, message=detail, detail=detail)
         return {
             "ok": True,
             "status": "updated",
             "previous_version": cur_ver,
             "version": _current_binary_version() or tag,
             "sha256": actual_sha,
-            "detail": f"Mihomo 已更新至 {tag}，SHA256 与健康检查均通过",
+            "detail": detail,
         }
+
+
+def start_update_mihomo(target_version: Optional[str]) -> Dict[str, Any]:
+    with _JOB_LOCK:
+        if _JOB["running"]:
+            return {"ok": True, "started": False, "status": "already-running", "detail": "更新任务正在进行中", "job": dict(_JOB)}
+        _JOB.update({
+            "running": True,
+            "done": False,
+            "ok": None,
+            "stage": "fetch_release",
+            "step": 1,
+            "total_steps": 6,
+            "message": "正在启动更新任务…",
+            "downloaded_bytes": 0,
+            "total_bytes": None,
+            "percent": None,
+            "speed_bps": None,
+            "target_version": target_version,
+            "detail": None,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        })
+        job_snap = dict(_JOB)
+    threading.Thread(target=update_mihomo, args=(target_version,), daemon=True).start()
+    return {"ok": True, "started": True, "status": "started", "detail": "已开始下载与安装", "job": job_snap}
 
 
 def rollback_mihomo() -> Dict[str, Any]:
@@ -296,6 +402,8 @@ class UpdateHandler(socketserver.StreamRequestHandler):
         action = payload.get("action") if isinstance(payload, dict) else None
         if action == "status":
             self._reply(_status())
+        elif action == "start_update_mihomo":
+            self._reply(start_update_mihomo(payload.get("target_version")))
         elif action == "update_mihomo":
             self._reply(update_mihomo(payload.get("target_version")))
         elif action == "rollback_mihomo":

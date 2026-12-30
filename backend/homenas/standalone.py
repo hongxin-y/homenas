@@ -24,7 +24,7 @@ from .config import ADMIN_PASSWORD, DB_PATH, ELECTRICITY_PRICE_CNY_PER_KWH, ELEC
 from .db import Database
 from .integrations import mihomo_rule_draft, mihomo_rule_toggle, mihomo_rules_apply, ping_target, select_mihomo_proxy
 from .power_cost import parse_period, period_cost, shanghai_tariff
-from .updates import apply_mihomo_update, check_updates, rollback_mihomo_update
+from .updates import apply_mihomo_update, check_updates, get_mihomo_update_progress, rollback_mihomo_update
 
 
 class Runtime:
@@ -261,6 +261,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.end_headers()
             self.wfile.write(data)
+            return
+        if path == "/api/updates/mihomo/progress":
+            if not self.require_user():
+                return
+            self.write_json(get_mihomo_update_progress())
             return
         if path == "/api/updates":
             if not self.require_user():
