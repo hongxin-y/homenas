@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#f3f1eb" />
   <title>HomeNAS · 私有运维台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261230i" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261230m" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -63,6 +63,8 @@
           <div class="nav-group"><p>连接与服务</p>
             <button class="nav-item" data-page="vpn"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3.5 19 6v5.2c0 4.4-2.8 7.7-7 9.3-4.2-1.6-7-4.9-7-9.3V6l7-2.5Z"/><path d="m9.2 12 1.8 1.8 3.8-4"/></svg></span><span class="nav-label">VPN</span><b>06</b></button>
             <button class="nav-item" data-page="services"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="5" rx="1.5"/><rect x="4" y="11" width="16" height="5" rx="1.5"/><path d="M8 6.5h.1M8 13.5h.1M8 18.5h8"/></svg></span><span class="nav-label">服务</span><b>07</b></button>
+            <button class="nav-item" data-page="apps"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg></span><span class="nav-label">应用</span><b>08</b></button>
+            <button class="nav-item" data-page="updates"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M5 19h14"/></svg></span><span class="nav-label">更新</span><b>09</b></button>
             <button class="nav-item" data-page="alerts"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 4v9"/><path d="M12 17.5v.1"/></svg></span><span class="nav-label">告警</span><b id="nav-alert-count">—</b></button>
           </div>
         </nav>
@@ -100,13 +102,15 @@
             <button type="button" class="sheet-link" data-page="storage"><span class="sheet-link-icon">DSK</span><span><strong>存储</strong><small>文件系统、块设备与 SMART</small></span><span aria-hidden="true">›</span></button>
             <button type="button" class="sheet-link" data-page="network"><span class="sheet-link-icon">NET</span><span><strong>网络</strong><small>物理接口与 TCP 状态</small></span><span aria-hidden="true">›</span></button>
             <button type="button" class="sheet-link" data-page="services"><span class="sheet-link-icon">SVC</span><span><strong>服务</strong><small>服务资产与 Seafile 健康</small></span><span aria-hidden="true">›</span></button>
+            <button type="button" class="sheet-link" data-page="apps"><span class="sheet-link-icon">APP</span><span><strong>应用</strong><small>账本、云盘与 AIPPT 安装包下载</small></span><span aria-hidden="true">›</span></button>
+            <button type="button" class="sheet-link" data-page="updates"><span class="sheet-link-icon">UPD</span><span><strong>更新</strong><small>VPN Core 版本检查与受控更新</small></span><span aria-hidden="true">›</span></button>
           </div>
           <div class="sheet-footer"><div class="connection-status"><span class="status-dot"></span><span><strong>采集在线</strong><small>LOCAL READ-ONLY MODE</small></span></div><button id="mobile-logout-button" type="button" class="ghost-button button-small">退出登录</button></div>
         </section>
       </div>
     </section>
   </div>
-  <script src="/static/main.js?v=20261230i" defer></script>
+  <script src="/static/main.js?v=20261230m" defer></script>
 </body>
 </html>
 

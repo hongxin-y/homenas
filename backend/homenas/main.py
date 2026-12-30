@@ -10,12 +10,14 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .apps import list_apps, resolve_download
 from .auth import AuthManager
 from .collector import Collector
 from .config import ADMIN_PASSWORD, DB_PATH, ELECTRICITY_PRICE_CNY_PER_KWH, ELECTRICITY_TARIFF_TIER, FRONTEND_DIR, SESSION_TTL_SECONDS, ensure_runtime_dir
 from .db import Database
 from .integrations import mihomo_rule_draft, mihomo_rule_toggle, mihomo_rules_apply, ping_target, select_mihomo_proxy
 from .power_cost import parse_period, period_cost, shanghai_tariff
+from .updates import apply_mihomo_update, check_updates, rollback_mihomo_update
 
 
 class LoginRequest(BaseModel):
@@ -38,6 +40,10 @@ class MihomoRuleDraftRequest(BaseModel):
 
 class MihomoRuleApplyRequest(BaseModel):
     rules: list[str] = Field(default_factory=list, max_length=500)
+
+
+class MihomoUpdateApplyRequest(BaseModel):
+    target_version: Optional[str] = Field(default=None, max_length=64)
 
 
 class MihomoRuleToggleRequest(BaseModel):
@@ -204,6 +210,55 @@ async def mihomo_traffic(request: Request, hours: int = 24, user: str = Depends(
         "tracked_since": live.get("tracked_since"),
         "reason": live.get("reason") if live.get("live_available") is False and not summary.get("available") else None,
     }
+
+
+@app.get("/api/v1/apps")
+@app.get("/api/apps")
+async def get_apps(request: Request, user: str = Depends(current_user)) -> Dict[str, Any]:
+    return await asyncio.to_thread(list_apps)
+
+
+@app.get("/api/apps/download/{artifact_id}")
+async def download_app(artifact_id: str, request: Request, user: str = Depends(current_user)):
+    resolved = await asyncio.to_thread(resolve_download, artifact_id)
+    if not resolved:
+        raise HTTPException(status_code=404, detail="安装包不存在")
+    file_path, filename, content_type = resolved
+    request.app.state.db.audit(user, "apps.download", {"artifact": artifact_id, "filename": filename})
+    return FileResponse(path=str(file_path), filename=filename, media_type=content_type)
+
+
+@app.get("/api/v1/updates")
+@app.get("/api/updates")
+async def get_updates(request: Request, force: bool = False, user: str = Depends(current_user)) -> Dict[str, Any]:
+    return await asyncio.to_thread(check_updates, force)
+
+
+@app.post("/api/updates/check")
+async def run_updates_check(request: Request, user: str = Depends(current_user)) -> Dict[str, Any]:
+    result = await asyncio.to_thread(check_updates, True)
+    request.app.state.db.audit(user, "updates.check", {"checked_at": result.get("checked_at")})
+    return result
+
+
+@app.post("/api/updates/mihomo/apply")
+async def run_mihomo_update(payload: MihomoUpdateApplyRequest, request: Request, user: str = Depends(current_user)) -> Dict[str, Any]:
+    result = await asyncio.to_thread(apply_mihomo_update, payload.target_version)
+    request.app.state.db.audit(user, "updates.mihomo_apply", {"version": result.get("version"), "status": result.get("status")})
+    if not result.get("ok"):
+        status = 403 if result.get("status") == "read-only" else 400
+        raise HTTPException(status_code=status, detail=result.get("detail") or "更新失败")
+    return result
+
+
+@app.post("/api/updates/mihomo/rollback")
+async def run_mihomo_rollback(request: Request, user: str = Depends(current_user)) -> Dict[str, Any]:
+    result = await asyncio.to_thread(rollback_mihomo_update)
+    request.app.state.db.audit(user, "updates.mihomo_rollback", {"version": result.get("version"), "status": result.get("status")})
+    if not result.get("ok"):
+        status = 403 if result.get("status") == "read-only" else 400
+        raise HTTPException(status_code=status, detail=result.get("detail") or "回滚失败")
+    return result
 
 
 @app.post("/api/vpn/ping")

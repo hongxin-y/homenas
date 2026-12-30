@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -10,6 +11,9 @@ from .integrations import MihomoTrafficTracker
 from .metrics import CollectorState, collect_snapshot
 from .power import PerfRAPLCollector
 from .power_cost import current_cost, period_cost, shanghai_tariff
+
+
+COST_CACHE_SECONDS = 30.0
 
 
 async def _to_thread(func, *args):
@@ -49,6 +53,8 @@ class Collector:
         self._stop = asyncio.Event()
         self.power_collector = PerfRAPLCollector()
         self.mihomo_traffic_tracker = MihomoTrafficTracker()
+        self._cost_inputs: Optional[Dict[str, Any]] = None
+        self._cost_inputs_at = 0.0
 
     async def start(self) -> Dict[str, Any]:
         await _to_thread(self.power_collector.ensure_running)
@@ -82,27 +88,37 @@ class Collector:
         await _to_thread(self.db.add_energy_samples, energy_samples)
         await _to_thread(self.db.add_metric_samples, metric_samples(snapshot))
         await _to_thread(self.db.write_alerts, snapshot["alerts"])
-        snapshot["power"]["daily"] = await _to_thread(self.db.energy_summary)
-        tariff = shanghai_tariff(ELECTRICITY_TARIFF_TIER)
-        daily = snapshot["power"]["daily"]
-        daily_records = await _to_thread(self.db.energy_records_for_period, daily["day"], daily["day"])
-        daily_tariff = period_cost(
-            daily,
-            ELECTRICITY_PRICE_CNY_PER_KWH,
-            daily["day"],
-            daily["day"],
-            daily_records,
-            tariff,
-        )
+        today = datetime.now().astimezone().date().isoformat()
+        cached = self._cost_inputs
+        if cached is None or cached["day"] != today or time.monotonic() - self._cost_inputs_at >= COST_CACHE_SECONDS:
+            # Daily/rolling energy aggregates scan up to a day of rows; refreshing
+            # them every 5 s only adds lock contention, so reuse them for 30 s.
+            daily = await _to_thread(self.db.energy_summary)
+            tariff = shanghai_tariff(ELECTRICITY_TARIFF_TIER)
+            daily_records = await _to_thread(self.db.energy_records_for_period, daily["day"], daily["day"])
+            daily_tariff = period_cost(
+                daily,
+                ELECTRICITY_PRICE_CNY_PER_KWH,
+                daily["day"],
+                daily["day"],
+                daily_records,
+                tariff,
+            )
+            recent_records = await _to_thread(
+                self.db.energy_records_since,
+                (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(),
+            )
+            cached = {"day": today, "daily": daily, "daily_tariff": daily_tariff, "recent": recent_records}
+            self._cost_inputs = cached
+            self._cost_inputs_at = time.monotonic()
+        daily = cached["daily"]
+        snapshot["power"]["daily"] = daily
         snapshot["power"]["cost"] = current_cost(
             snapshot["power"],
             daily,
             ELECTRICITY_PRICE_CNY_PER_KWH,
-            daily_tariff,
-            await _to_thread(
-                self.db.energy_records_since,
-                (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(),
-            ),
+            cached["daily_tariff"],
+            cached["recent"],
         )
         self.latest = snapshot
         return snapshot

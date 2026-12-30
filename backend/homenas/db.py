@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import datetime, timedelta, timezone
+import time as _time
+from contextlib import closing
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -274,15 +276,27 @@ class Database:
         summary["day"] = requested_day
         return summary
 
+    @staticmethod
+    def local_day_bounds(start: str, end: str) -> tuple[str, str]:
+        """Convert an inclusive local-calendar date range into UTC ISO bounds.
+
+        Comparing the raw ``ts`` column against these bounds lets SQLite use the
+        ``(ts, domain)`` index.  The previous ``date(ts, 'localtime')`` predicate
+        forced a full scan of every energy row on each collector cycle.
+        """
+        start_dt = datetime.combine(date.fromisoformat(start), dtime.min).astimezone(timezone.utc)
+        end_dt = datetime.combine(date.fromisoformat(end) + timedelta(days=1), dtime.min).astimezone(timezone.utc)
+        return start_dt.isoformat(), end_dt.isoformat()
+
     def energy_period(self, start: str, end: str) -> Dict[str, Any]:
         """Return per-domain energy for an inclusive local-calendar date range."""
+        lower, upper = self.local_day_bounds(start, end)
         with self._lock:
             rows = self.conn.execute(
                 "SELECT domain, SUM(energy_j) AS joules, AVG(watts) AS average_watts, "
                 "MAX(watts) AS peak_watts, COUNT(*) AS samples "
-                "FROM energy_records WHERE quality='ok' AND date(ts, 'localtime') >= ? "
-                "AND date(ts, 'localtime') <= ? GROUP BY domain",
-                (start, end),
+                "FROM energy_records WHERE quality='ok' AND ts >= ? AND ts < ? GROUP BY domain",
+                (lower, upper),
             ).fetchall()
         domains: Dict[str, Dict[str, Any]] = {}
         for row in rows:
@@ -317,13 +331,14 @@ class Database:
         tariff calculation cannot accidentally turn component readings into
         an outlet-power estimate.
         """
+        lower, upper = self.local_day_bounds(start, end)
         with self._lock:
             rows = self.conn.execute(
                 "SELECT ts, energy_j FROM energy_records "
                 "WHERE quality='ok' AND domain='package' "
-                "AND date(ts, 'localtime') >= ? AND date(ts, 'localtime') <= ? "
+                "AND ts >= ? AND ts < ? "
                 "ORDER BY ts",
-                (start, end),
+                (lower, upper),
             ).fetchall()
         return [(str(row["ts"]), float(row["energy_j"])) for row in rows if row["energy_j"] is not None]
 
@@ -350,8 +365,16 @@ class Database:
             ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
+    # Short server-side cache so repeated tab switches / polling never re-aggregate.
+    _CHART_TTL = {"5m": 2.0, "1h": 10.0, "6h": 30.0, "24h": 30.0}
+
     def chart_history(self, window: str = "5m") -> Dict[str, Any]:
-        """Return bucket-aggregated chart points from SQLite up to 24 hours."""
+        """Return bucket-aggregated chart points from SQLite up to 24 hours.
+
+        Uses its own short-lived connection (WAL readers do not block writers),
+        so a slow collector cycle holding the shared connection lock can never
+        stall the dashboard charts.
+        """
         windows = {
             "5m": (5 * 60, 5),
             "1h": (60 * 60, 30),
@@ -359,6 +382,13 @@ class Database:
             "24h": (24 * 60 * 60, 600),
         }
         key = window if window in windows else "5m"
+        cache = getattr(self, "_chart_cache", None)
+        if cache is None:
+            cache = self._chart_cache = {}
+        cached = cache.get(key)
+        now_mono = _time.monotonic()
+        if cached is not None and now_mono - cached[0] < self._CHART_TTL[key]:
+            return cached[1]
         span_seconds, bucket_seconds = windows[key]
         since = (datetime.now(timezone.utc) - timedelta(seconds=span_seconds)).isoformat()
         metric_map = {
@@ -369,9 +399,9 @@ class Database:
             "power.package": "power_watts",
         }
         buckets: Dict[int, Dict[str, Any]] = {}
-        with self._lock:
+        with closing(sqlite3.connect(str(self.path), timeout=10)) as reader:
             for metric_name, field_name in metric_map.items():
-                rows = self.conn.execute(
+                rows = reader.execute(
                     "SELECT CAST(strftime('%s', ts) AS INTEGER) / ? AS b, AVG(value), MAX(ts) "
                     "FROM metric_samples WHERE metric = ? AND ts >= ? AND value IS NOT NULL "
                     "GROUP BY b ORDER BY b",
@@ -395,12 +425,14 @@ class Database:
                         entry["timestamp"] = max_ts
                     entry[field_name] = float(avg_val) if avg_val is not None else None
         points = [buckets[k] for k in sorted(buckets.keys())]
-        return {
+        result = {
             "window": key,
             "span_seconds": span_seconds,
             "bucket_seconds": bucket_seconds,
             "points": points,
         }
+        cache[key] = (now_mono, result)
+        return result
 
     def write_alerts(self, alerts: List[Dict[str, Any]]) -> None:
         now = utc_now()

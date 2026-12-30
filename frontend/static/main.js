@@ -13,8 +13,14 @@
         mihomoDraftResult: null,
         powerCostResult: null,
         chartWindow: "5m",
-        chartHistory: null,
-        chartHistoryWindow: null,
+        chartCache: {},
+        chartLoading: null,
+        chartError: {},
+        updatesData: null,
+        updatesLoading: false,
+        updatesActionResult: null,
+        appsData: null,
+        appsLoading: false,
     };
     const $ = (id) => document.getElementById(id);
     const esc = (value) => String(value ?? "Unavailable").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] || c));
@@ -89,6 +95,13 @@
         const bad = ["critical", "failed", "offline", "unreachable", "invalid-target"].includes(status);
         return `<span class="status-pill ${ok ? "ok" : bad ? "bad" : "warn"}"><i class="status-symbol" aria-hidden="true"></i><span>${esc(status || "unknown")}</span></span>`;
     };
+    function setBanner(el, key, className, html) {
+        state[key] = { className, html };
+        if (el) {
+            el.className = className;
+            el.innerHTML = html;
+        }
+    }
     async function api(path, options = {}) {
         const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
         const response = await fetch(path, Object.assign({}, options, { headers, credentials: "same-origin" }));
@@ -113,8 +126,14 @@
         state.mihomoDraftResult = null;
         state.powerCostResult = null;
         state.chartWindow = "5m";
-        state.chartHistory = null;
-        state.chartHistoryWindow = null;
+        state.chartCache = {};
+        state.chartLoading = null;
+        state.chartError = {};
+        state.updatesData = null;
+        state.updatesLoading = false;
+        state.updatesActionResult = null;
+        state.appsData = null;
+        state.appsLoading = false;
         loginView(true);
     }
     function metricCard(label, value, foot, color = "") { return `<article class="metric-card"><div class="metric-card-head"><div class="metric-label">${label}</div><span class="metric-spark ${color}" aria-hidden="true"></span></div><div class="metric-value ${color}">${value}</div><div class="metric-foot">${foot}</div></article>`; }
@@ -133,12 +152,30 @@
         return `<div class="range-tabs" role="group" aria-label="时间范围">${opts.map(([key, label]) => `<button type="button" class="range-tab${state.chartWindow === key ? " active" : ""}" data-chart-window="${key}" aria-pressed="${state.chartWindow === key ? "true" : "false"}">${label}</button>`).join("")}</div>`;
     }
     function activeHistory(data) {
-        if (state.chartWindow !== "5m" && state.chartHistoryWindow === state.chartWindow && Array.isArray(state.chartHistory)) {
-            return state.chartHistory;
-        }
-        return data.history || [];
+        if (state.chartWindow === "5m")
+            return data.history || [];
+        return state.chartCache[state.chartWindow]?.points ?? null;
+    }
+    let chartPayloads = {};
+    let chartCounter = 0;
+    function chartValue(value, unit) {
+        if (!finite(value))
+            return "Unavailable";
+        const num = Number(value);
+        if (unit === "%")
+            return `${num.toFixed(1)}%`;
+        if (unit === "W")
+            return `${num.toFixed(2)} W`;
+        return rate(num);
     }
     function chart(history, series, unit, wide = false) {
+        if (history === null) {
+            const failure = state.chartError[state.chartWindow];
+            const label = { "1h": "1 小时", "6h": "6 小时", "24h": "24 小时" }[state.chartWindow] || "";
+            return failure
+                ? `<div class="chart-placeholder failure">${label}历史加载失败：${esc(failure)}<br><span class="metric-foot">点击上方时间范围可重试</span></div>`
+                : `<div class="chart-placeholder"><span class="spinner" aria-hidden="true"></span>正在加载 ${label}历史…</div>`;
+        }
         const rows = state.chartWindow === "5m" ? (history || []).slice(-60) : (history || []);
         const all = series.flatMap((item) => rows.map((row) => Number(row[item.key])).filter(Number.isFinite));
         if (!all.length)
@@ -197,7 +234,10 @@
             const anchor = pos === 0 && tickIndices.length > 1 ? "start" : pos === tickIndices.length - 1 && tickIndices.length > 1 ? "end" : "middle";
             return `<text class="chart-x-label" x="${x(idx)}" y="${height - 6}" text-anchor="${anchor}">${esc(label)}</text>`;
         }).join("");
-        return `<div class="chart-shell${wide ? " chart-wide" : ""}"><div class="chart-unit">单位：${esc(unit)} · 最大刻度 ${esc(formatAxis(max))}</div><svg class="chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(series.map((item) => item.label).join("、"))}趋势图">${grid}${lines}${xLabels}</svg><div class="legend">${series.map((item) => `<span><i class="${item.color}"></i>${esc(item.label)}（${esc(unit)}）</span>`).join("")}</div></div>`;
+        const id = `chart-${++chartCounter}`;
+        chartPayloads[id] = { rows, series, unit, width, height, left, right, top, bottom, max, showSeconds };
+        const dots = series.map((item, idx) => `<circle class="chart-hover-dot ${item.color}" data-dot="${idx}" r="4.5" visibility="hidden" />`).join("");
+        return `<div class="chart-shell${wide ? " chart-wide" : ""}" data-chart-id="${id}"><div class="chart-unit">单位：${esc(unit)} · 最大刻度 ${esc(formatAxis(max))}</div><div class="chart-stage"><svg class="chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(series.map((item) => item.label).join("、"))}趋势图">${grid}${lines}<line class="chart-hover-line" y1="${top}" y2="${top + plotHeight}" visibility="hidden" />${dots}${xLabels}<rect class="chart-hitbox" x="${left}" y="${top}" width="${plotWidth}" height="${plotHeight}" fill="transparent" /></svg><div class="chart-tooltip" hidden></div></div><div class="legend">${series.map((item) => `<span><i class="${item.color}"></i>${esc(item.label)}（${esc(unit)}）</span>`).join("")}</div></div>`;
     }
     function alertList(alerts) {
         if (!alerts?.length)
@@ -331,6 +371,63 @@
     function servicesPage(data) {
         return `<div class="page-grid"><section class="panel"><div class="panel-head"><div><h3>服务资产清单</h3><p>端口线索不会单独证明服务身份</p></div></div><div class="table-wrap"><table class="wide-table"><thead><tr><th>名称</th><th>分类</th><th>部署</th><th>状态</th><th>健康</th><th>来源</th></tr></thead><tbody>${(data.services || []).map((x) => `<tr><td>${esc(x.name)}</td><td>${esc(x.category)}</td><td>${esc(x.deployment)}</td><td>${pill(x.status)}</td><td>${esc(x.health)}</td><td>${esc(x.source)}</td></tr>`).join("")}</tbody></table></div></section><section class="panel"><div class="panel-head"><div><h3>Seafile CE</h3><p>只读 HTTP 健康检查</p></div>${pill(data.seafile?.healthy === true ? "healthy" : data.seafile?.healthy === false ? "failed" : "unknown")}</div><div class="notice">${esc(data.seafile?.detail || data.seafile?.reason || "未配置健康端点")}</div></section></div>`;
     }
+    function appsPage() {
+        const apps = state.appsData?.apps;
+        if (!apps) {
+            return `<div class="page-grid"><section class="panel"><div class="panel-head"><div><h3>私有应用商店</h3><p>正在读取 NAS 上的应用与安卓安装包…</p></div></div><div class="chart-placeholder"><span class="spinner" aria-hidden="true"></span>正在读取本地应用清单…</div></section></div>`;
+        }
+        const cards = apps.map((app) => {
+            const downloads = app.downloads || [];
+            const primaryDl = downloads[0];
+            const extraDls = downloads.slice(1);
+            const statusBadge = app.status === "online" ? pill("online") : app.status === "available" ? `<span class="status-pill"><i class="status-symbol" aria-hidden="true"></i><span>可下载</span></span>` : pill("unavailable");
+            const metaRows = [
+                `<div class="data-row"><span>当前版本</span><strong>${esc(app.version || "Unavailable")}</strong></div>`,
+                app.package_id ? `<div class="data-row"><span>应用标识</span><strong>${esc(app.package_id)}</strong></div>` : "",
+                primaryDl ? `<div class="data-row"><span>安装包大小</span><strong>${bytes(primaryDl.size_bytes)}</strong></div>` : "",
+                primaryDl?.sha256 ? `<div class="data-row"><span>SHA256</span><strong><code>${esc(String(primaryDl.sha256).slice(0, 16))}…</code></strong></div>` : "",
+            ].filter(Boolean).join("");
+            const actions = [
+                primaryDl ? `<a class="primary-button button-small app-link-btn" href="${esc(primaryDl.url)}" download>${esc(primaryDl.label)}</a>` : "",
+                app.web_url ? `<a class="ghost-button button-small app-link-btn" href="${esc(app.web_url)}" target="_blank" rel="noopener noreferrer">打开 Web 端 ↗</a>` : "",
+                ...extraDls.map((dl) => `<a class="ghost-button button-small app-link-btn" href="${esc(dl.url)}" download>${esc(dl.label)} (${bytes(dl.size_bytes)})</a>`),
+            ].filter(Boolean).join("");
+            return `<article class="panel app-card"><div class="app-card-head"><div class="app-badge ${esc(app.accent || "")}">${esc(app.badge || "APP")}</div><div class="app-title-wrap"><h3>${esc(app.name)}</h3><p>${esc(app.category)}</p></div>${statusBadge}</div><p class="app-desc">${esc(app.description || "")}</p><div class="data-list">${metaRows}</div>${app.notes ? `<div class="notice">${esc(app.notes)}</div>` : ""}<div class="button-row app-actions">${actions || `<span class="muted">暂无可用安装包或入口</span>`}</div></article>`;
+        }).join("");
+        return `<div class="page-grid"><div class="notice">直接从当前已登录的 HomeNAS 会话下载最新 APK / 客户端安装包；Web 入口通过 Tailscale HTTPS 访问。</div><div class="apps-grid">${cards}</div></div>`;
+    }
+    function updateStatusPill(status) {
+        if (status === "up-to-date")
+            return `<span class="status-pill ok"><i class="status-symbol" aria-hidden="true"></i><span>已是最新</span></span>`;
+        if (status === "ok")
+            return `<span class="status-pill"><i class="status-symbol" aria-hidden="true"></i><span>仅本地</span></span>`;
+        if (status === "update-available")
+            return `<span class="status-pill warn"><i class="status-symbol" aria-hidden="true"></i><span>有新版本</span></span>`;
+        if (status === "check-failed")
+            return `<span class="status-pill bad"><i class="status-symbol" aria-hidden="true"></i><span>检查失败</span></span>`;
+        return `<span class="status-pill"><i class="status-symbol" aria-hidden="true"></i><span>${esc(status || "仅本地")}</span></span>`;
+    }
+    function updatesPage() {
+        const upd = state.updatesData;
+        if (!upd) {
+            return `<div class="page-grid"><section class="panel"><div class="panel-head"><div><h3>版本与更新检查</h3><p>正在检查本地组件与官方发布版本…</p></div><button type="button" id="updates-check-btn" class="ghost-button button-small" ${state.updatesLoading ? "disabled" : ""}>${state.updatesLoading ? "检查中…" : "立即检查"}</button></div><div class="chart-placeholder"><span class="spinner" aria-hidden="true"></span>正在读取本地版本与官方 Release…</div></section></div>`;
+        }
+        const items = upd.items || [];
+        const mihomo = items.find((i) => i.id === "mihomo") || {};
+        const tailscale = items.find((i) => i.id === "tailscale") || {};
+        const seafile = items.find((i) => i.id === "seafile") || {};
+        const helper = upd.helper || {};
+        const canApply = !!helper.enabled && mihomo.update_available === true && !!mihomo.asset?.digest;
+        const canRollback = !!helper.enabled && !!helper.has_backup;
+        const actionClass = state.updatesActionResult ? state.updatesActionResult.className : "ping-result muted";
+        const actionHtml = state.updatesActionResult
+            ? state.updatesActionResult.html
+            : (helper.enabled
+                ? "受控更新 helper 已就绪：下载后将校验 SHA256、预检配置并在健康检查失败时自动回滚。"
+                : `当前仅开放只读检查（${esc(helper.reason || "受控更新 helper 未启用")}）。`);
+        const asset = mihomo.asset;
+        return `<div class="page-grid"><div class="metrics-grid">${metricCard("Mihomo Core", esc(mihomo.current_version || "Unavailable"), mihomo.latest_version ? `最新 ${esc(mihomo.latest_version)}` : esc(mihomo.detail || "未获取最新"), mihomo.update_available ? "warn" : "accent")}${metricCard("Tailscale", esc(tailscale.current_version || "Unavailable"), tailscale.latest_version ? `最新 ${esc(tailscale.latest_version)}` : esc(tailscale.detail || "未获取最新"), tailscale.update_available ? "warn" : "blue")}${metricCard("Seafile", esc(seafile.current_version || "Unavailable"), esc(seafile.detail || "Docker"), "blue")}${metricCard("更新通道", helper.enabled ? "已就绪" : "仅检查", esc(helper.reason || "只读检查"), helper.enabled ? "accent" : "")}</div><section class="panel"><div class="panel-head"><div><h3>Mihomo Core 受控更新</h3><p>仅从官方 MetaCubeX/mihomo Release 下载并校验 SHA256；替换前先执行配置预检，重启失败自动回滚。</p></div>${updateStatusPill(mihomo.status)}</div><div class="data-list"><div class="data-row"><span>当前版本</span><strong>${esc(mihomo.current_version || "Unavailable")}</strong></div><div class="data-row"><span>官方最新</span><strong>${esc(mihomo.latest_version || "Unavailable")}</strong></div><div class="data-row"><span>发布时间</span><strong>${mihomo.published_at ? esc(new Date(mihomo.published_at).toLocaleString("zh-CN", { hour12: false })) : "Unavailable"}</strong></div><div class="data-row"><span>安装包 / SHA256</span><strong>${asset ? `${esc(asset.name)} · ${asset.digest ? "已提供摘要" : "无摘要"}` : "Unavailable"}</strong></div><div class="data-row"><span>可回滚备份</span><strong>${helper.has_backup ? esc(helper.backup_version || "已保留上一版本") : "暂无"}</strong></div></div><div class="button-row"><button type="button" id="updates-check-btn" class="ghost-button button-small" ${state.updatesLoading ? "disabled" : ""}>${state.updatesLoading ? "检查中…" : "立即检查"}</button><button type="button" id="updates-mihomo-apply" class="primary-button button-small" data-target-version="${esc(mihomo.latest_version || "")}" ${canApply ? "" : "disabled"}>${mihomo.update_available === false ? "已是最新版本" : helper.enabled ? `下载并更新至 ${esc(mihomo.latest_version || "最新")}` : "只读：未启用受控 helper"}</button><button type="button" id="updates-mihomo-rollback" class="ghost-button button-small" ${canRollback ? "" : "disabled"}>回滚上一版本</button></div><div id="updates-action-result" class="${actionClass}">${actionHtml}</div>${mihomo.release_notes ? `<details class="release-notes"><summary>查看 ${esc(mihomo.latest_version || "最新")} 更新说明</summary><pre>${esc(mihomo.release_notes)}</pre></details>` : ""}</section><section class="panel"><div class="panel-head"><div><h3>基础设施版本清单</h3><p>上次检查：${upd.checked_at ? esc(new Date(upd.checked_at).toLocaleString("zh-CN", { hour12: false })) : "—"}</p></div></div><div class="table-wrap"><table class="wide-table"><thead><tr><th>组件</th><th>安装方式</th><th>当前版本</th><th>上游最新</th><th>状态</th><th>说明</th></tr></thead><tbody>${items.map((item) => `<tr><td><strong>${esc(item.name)}</strong></td><td>${esc(item.install_mode)}</td><td>${esc(item.current_version || "Unavailable")}</td><td>${esc(item.latest_version || "—")}</td><td>${updateStatusPill(item.status)}</td><td>${esc(item.detail || "—")}</td></tr>`).join("")}</tbody></table></div></section></div>`;
+    }
     function pageContent(page, data) {
         if (page === "overview")
             return overview(data);
@@ -346,18 +443,98 @@
             return vpnPage(data);
         if (page === "services")
             return servicesPage(data);
+        if (page === "apps")
+            return appsPage();
+        if (page === "updates")
+            return updatesPage();
         return `<div class="page-grid"><section class="panel"><div class="panel-head"><div><h3>告警中心</h3><p>站内告警 · 恢复状态保留在 SQLite</p></div></div>${alertList(data.alerts)}</section></div>`;
     }
-    const titles = { overview: ["OVERVIEW", "总览", "先看整体健康，再处理需要注意的信号。"], system: ["SYSTEM", "系统", "确认主机身份、资源压力和高占用进程。"], power: ["POWER", "功耗", "以 Package 为主线，分开理解能耗与上海分时电价。"], storage: ["STORAGE", "存储", "先找空间压力，再核对文件系统与块设备状态。"], network: ["NETWORK", "网络", "观察物理吞吐和连接状态，不重复计算虚拟接口。"], vpn: ["VPN", "VPN", "在当前上下文里选择节点、检查转发并验证连通性。"], services: ["SERVICES", "服务", "查看服务资产、部署线索和健康状态。"], alerts: ["ALERTS", "告警", "按严重程度处理当前活动信号，并回到所属页面确认。"] };
+    const titles = { overview: ["OVERVIEW", "总览", "先看整体健康，再处理需要注意的信号。"], system: ["SYSTEM", "系统", "确认主机身份、资源压力和高占用进程。"], power: ["POWER", "功耗", "以 Package 为主线，分开理解能耗与上海分时电价。"], storage: ["STORAGE", "存储", "先找空间压力，再核对文件系统与块设备状态。"], network: ["NETWORK", "网络", "观察物理吞吐和连接状态，不重复计算虚拟接口。"], vpn: ["VPN", "VPN", "在当前上下文里选择节点、检查转发并验证连通性。"], services: ["SERVICES", "服务", "查看服务资产、部署线索和健康状态。"], apps: ["APPS", "应用", "集中访问自托管 Web 服务与下载最新 Android APK 安装包。"], updates: ["UPDATES", "更新", "检查基础设施版本，并在校验与回滚保护下更新 VPN Core。"], alerts: ["ALERTS", "告警", "按严重程度处理当前活动信号，并回到所属页面确认。"] };
+    function bindChartTooltips() {
+        document.querySelectorAll(".chart-shell[data-chart-id]").forEach((shell) => {
+            const payload = chartPayloads[shell.dataset.chartId || ""];
+            if (!payload || !payload.rows.length)
+                return;
+            const svg = shell.querySelector("svg");
+            const hitbox = shell.querySelector(".chart-hitbox");
+            const hoverLine = shell.querySelector(".chart-hover-line");
+            const tooltip = shell.querySelector(".chart-tooltip");
+            const stage = shell.querySelector(".chart-stage");
+            if (!svg || !hitbox || !hoverLine || !tooltip || !stage)
+                return;
+            const dots = Array.from(shell.querySelectorAll(".chart-hover-dot"));
+            const plotWidth = payload.width - payload.left - payload.right;
+            const plotHeight = payload.height - payload.top - payload.bottom;
+            const xFor = (idx) => payload.left + (payload.rows.length <= 1 ? plotWidth / 2 : idx * plotWidth / (payload.rows.length - 1));
+            const yFor = (val) => payload.top + plotHeight * (1 - val / payload.max);
+            const formatTs = (value) => {
+                if (!value)
+                    return "—";
+                const date = new Date(value);
+                if (Number.isNaN(date.getTime()))
+                    return "—";
+                return payload.showSeconds
+                    ? date.toLocaleString("zh-CN", { hour12: false, month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" })
+                    : date.toLocaleString("zh-CN", { hour12: false, month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+            };
+            const hide = () => {
+                hoverLine.setAttribute("visibility", "hidden");
+                dots.forEach((dot) => dot.setAttribute("visibility", "hidden"));
+                tooltip.hidden = true;
+            };
+            const showAt = (clientX) => {
+                const rect = svg.getBoundingClientRect();
+                if (!rect.width)
+                    return;
+                const svgX = (clientX - rect.left) * (payload.width / rect.width);
+                const rawIdx = payload.rows.length <= 1 ? 0 : Math.round(((svgX - payload.left) / plotWidth) * (payload.rows.length - 1));
+                const idx = Math.max(0, Math.min(payload.rows.length - 1, rawIdx));
+                const row = payload.rows[idx];
+                const cx = xFor(idx);
+                hoverLine.setAttribute("x1", String(cx));
+                hoverLine.setAttribute("x2", String(cx));
+                hoverLine.setAttribute("visibility", "visible");
+                const linesHtml = payload.series.map((item, sIdx) => {
+                    const val = row?.[item.key];
+                    const dot = dots[sIdx];
+                    if (dot) {
+                        if (val != null && Number.isFinite(Number(val))) {
+                            dot.setAttribute("cx", String(cx));
+                            dot.setAttribute("cy", String(yFor(Number(val))));
+                            dot.setAttribute("visibility", "visible");
+                        }
+                        else {
+                            dot.setAttribute("visibility", "hidden");
+                        }
+                    }
+                    return `<div class="chart-tooltip-row"><span><i class="${item.color}"></i>${esc(item.label)}</span><strong>${esc(chartValue(val, payload.unit))}</strong></div>`;
+                }).join("");
+                tooltip.innerHTML = `<div class="chart-tooltip-time">${esc(formatTs(row?.timestamp))}</div>${linesHtml}`;
+                tooltip.hidden = false;
+                const stageRect = stage.getBoundingClientRect();
+                const pxX = rect.left - stageRect.left + (cx / payload.width) * rect.width;
+                const tipWidth = tooltip.offsetWidth || 140;
+                const flipLeft = pxX + tipWidth + 14 > stageRect.width;
+                tooltip.style.left = `${Math.max(4, flipLeft ? pxX - tipWidth - 12 : pxX + 12)}px`;
+                tooltip.style.top = "8px";
+            };
+            hitbox.addEventListener("pointermove", (event) => showAt(event.clientX));
+            hitbox.addEventListener("pointerdown", (event) => showAt(event.clientX));
+            stage.addEventListener("pointerleave", hide);
+        });
+    }
     function bindPageActions() {
-        document.querySelectorAll("[data-chart-window]").forEach((button) => button.addEventListener("click", async () => {
+        bindChartTooltips();
+        document.querySelectorAll("[data-chart-window]").forEach((button) => button.addEventListener("click", () => {
             const nextWindow = button.dataset.chartWindow || "5m";
-            if (state.chartWindow === nextWindow && (nextWindow === "5m" || state.chartHistoryWindow === nextWindow))
+            const alreadyLoaded = nextWindow === "5m" || !!state.chartCache[nextWindow];
+            if (state.chartWindow === nextWindow && alreadyLoaded)
                 return;
             state.chartWindow = nextWindow;
-            render();
+            delete state.chartError[nextWindow];
+            render(); // instantly shows cached points or a loading placeholder, never stale data
             if (nextWindow !== "5m")
-                await loadChartHistory(nextWindow);
+                void loadChartHistory(nextWindow);
         }));
         const costForm = document.getElementById("power-cost-form");
         const costResult = document.getElementById("power-cost-result");
@@ -390,13 +567,6 @@
         const pingResult = document.getElementById("ping-result");
         target?.addEventListener("input", () => { state.pingTarget = target.value; });
         const nowText = () => new Date().toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
-        const setBanner = (el, key, className, html) => {
-            state[key] = { className, html };
-            if (el) {
-                el.className = className;
-                el.innerHTML = html;
-            }
-        };
         const runPing = async (value) => {
             if (!target || !pingResult)
                 return;
@@ -505,12 +675,52 @@
         finally {
             applyButton.removeAttribute("disabled");
         } });
+        const checkUpdatesBtn = document.getElementById("updates-check-btn");
+        const applyUpdateBtn = document.getElementById("updates-mihomo-apply");
+        const rollbackUpdateBtn = document.getElementById("updates-mihomo-rollback");
+        const updateActionResult = document.getElementById("updates-action-result");
+        checkUpdatesBtn?.addEventListener("click", () => { void loadUpdates(true); });
+        applyUpdateBtn?.addEventListener("click", async () => {
+            const targetVersion = applyUpdateBtn.dataset.targetVersion || "";
+            if (!window.confirm(`确认下载并更新 Mihomo Core 至 ${targetVersion || "最新版本"} 吗？\n系统会校验 SHA256、预检配置并自动备份当前版本；若重启后健康检查失败将自动回滚。`))
+                return;
+            applyUpdateBtn.disabled = true;
+            setBanner(updateActionResult, "updatesActionResult", "ping-result muted", "正在下载、校验 SHA256、预检配置并重启 Mihomo…");
+            try {
+                const res = await api("/api/updates/mihomo/apply", { method: "POST", body: JSON.stringify({ target_version: targetVersion || null }) });
+                setBanner(updateActionResult, "updatesActionResult", "ping-result success", esc(res.detail || "Mihomo 更新完成"));
+                await loadUpdates(true);
+            }
+            catch (error) {
+                setBanner(updateActionResult, "updatesActionResult", "ping-result failure", esc(error.message || "Mihomo 更新失败"));
+            }
+            finally {
+                applyUpdateBtn.disabled = false;
+            }
+        });
+        rollbackUpdateBtn?.addEventListener("click", async () => {
+            if (!window.confirm("确认将 Mihomo Core 回滚到上一备份版本并重启吗？"))
+                return;
+            rollbackUpdateBtn.disabled = true;
+            setBanner(updateActionResult, "updatesActionResult", "ping-result muted", "正在恢复备份并重启 Mihomo…");
+            try {
+                const res = await api("/api/updates/mihomo/rollback", { method: "POST", body: "{}" });
+                setBanner(updateActionResult, "updatesActionResult", "ping-result success", esc(res.detail || "已回滚并重启"));
+                await loadUpdates(true);
+            }
+            catch (error) {
+                setBanner(updateActionResult, "updatesActionResult", "ping-result failure", esc(error.message || "回滚失败"));
+            }
+            finally {
+                rollbackUpdateBtn.disabled = false;
+            }
+        });
     }
     function syncNavigation() {
         const page = state.page;
         document.querySelectorAll("[data-page]").forEach((item) => item.classList.toggle("active", item.dataset.page === page));
         const more = $("mobile-more-button");
-        const morePage = ["system", "storage", "network", "services"].includes(page);
+        const morePage = ["system", "storage", "network", "services", "apps", "updates"].includes(page);
         more.classList.toggle("active", morePage);
     }
     function enhanceMobileTables() {
@@ -543,34 +753,92 @@
         document.body.classList.add("sheet-open");
         window.setTimeout(() => sheet.querySelector("[data-more-close]")?.focus(), 0);
     }
-    function navigate(page) { state.page = page; closeMoreSheet(); syncNavigation(); render(); window.scrollTo({ top: 0, behavior: "auto" }); }
-    function render() { if (!state.data)
-        return; $("page-eyebrow").textContent = titles[state.page][0]; $("page-title").textContent = titles[state.page][1]; $("page-subtitle").textContent = titles[state.page][2]; $("page-content").innerHTML = pageContent(state.page, state.data); enhanceMobileTables(); const alertCount = String(state.data.alerts?.length || 0); $("nav-alert-count").textContent = alertCount; $("mobile-alert-count").textContent = alertCount; $("last-updated").textContent = state.data.timestamp ? `更新于 ${new Date(state.data.timestamp).toLocaleTimeString()}` : "等待采集…"; syncNavigation(); bindPageActions(); }
-    async function loadChartHistory(windowKey) {
+    async function loadUpdates(force = false) {
+        if (state.updatesLoading)
+            return;
+        state.updatesLoading = true;
+        if (state.page === "updates")
+            render();
         try {
-            const result = await api(`/api/history?window=${encodeURIComponent(windowKey)}`);
-            if (state.chartWindow === windowKey && Array.isArray(result.points)) {
-                state.chartHistory = result.points;
-                state.chartHistoryWindow = windowKey;
-                render();
-            }
+            state.updatesData = await api(force ? "/api/updates/check" : "/api/updates", force ? { method: "POST", body: "{}" } : {});
         }
-        catch {
-            // Keep existing chart points if backend does not support /api/history yet.
+        catch (error) {
+            if (state.page === "updates")
+                setBanner(document.getElementById("updates-action-result"), "updatesActionResult", "ping-result failure", esc(error?.message || "检查更新失败"));
+        }
+        finally {
+            state.updatesLoading = false;
+            if (state.page === "updates" && !tooltipVisible())
+                render();
         }
     }
+    async function loadApps() {
+        if (state.appsLoading)
+            return;
+        state.appsLoading = true;
+        try {
+            state.appsData = await api("/api/apps");
+        }
+        catch {
+            // Keep placeholder if /api/apps is not yet available.
+        }
+        finally {
+            state.appsLoading = false;
+            if (state.page === "apps" && !tooltipVisible())
+                render();
+        }
+    }
+    function navigate(page) { state.page = page; closeMoreSheet(); syncNavigation(); render(); window.scrollTo({ top: 0, behavior: "auto" }); if (page === "updates" && !state.updatesData)
+        void loadUpdates(false); if (page === "apps" && !state.appsData)
+        void loadApps(); }
+    function render() { if (!state.data)
+        return; chartPayloads = {}; chartCounter = 0; $("page-eyebrow").textContent = titles[state.page][0]; $("page-title").textContent = titles[state.page][1]; $("page-subtitle").textContent = titles[state.page][2]; $("page-content").innerHTML = pageContent(state.page, state.data); enhanceMobileTables(); const alertCount = String(state.data.alerts?.length || 0); $("nav-alert-count").textContent = alertCount; $("mobile-alert-count").textContent = alertCount; $("last-updated").textContent = state.data.timestamp ? `更新于 ${new Date(state.data.timestamp).toLocaleTimeString()}` : "等待采集…"; syncNavigation(); bindPageActions(); }
+    const CHART_CACHE_TTL_MS = { "1h": 15000, "6h": 45000, "24h": 60000 };
+    const chartInflight = {};
+    async function loadChartHistory(windowKey) {
+        const cached = state.chartCache[windowKey];
+        if (cached && Date.now() - cached.at < (CHART_CACHE_TTL_MS[windowKey] ?? 30000))
+            return;
+        if (chartInflight[windowKey])
+            return;
+        chartInflight[windowKey] = true;
+        try {
+            const result = await api(`/api/history?window=${encodeURIComponent(windowKey)}`);
+            if (Array.isArray(result.points)) {
+                state.chartCache[windowKey] = { points: result.points, at: Date.now() };
+                delete state.chartError[windowKey];
+            }
+        }
+        catch (error) {
+            // Keep already cached points on a background refresh failure; only surface errors when nothing is shown yet.
+            if (!state.chartCache[windowKey])
+                state.chartError[windowKey] = error?.message || "请求失败";
+        }
+        finally {
+            chartInflight[windowKey] = false;
+            if (state.chartWindow === windowKey && !tooltipVisible())
+                render();
+        }
+    }
+    function tooltipVisible() { return !!document.querySelector(".chart-tooltip:not([hidden])"); }
     async function refresh() {
         try {
             state.data = await api("/api/overview");
-            if (state.chartWindow !== "5m") {
-                await loadChartHistory(state.chartWindow);
-            }
-            render();
+            // Never let a slow history request delay the regular 5 s dashboard refresh.
+            if (state.chartWindow !== "5m")
+                void loadChartHistory(state.chartWindow);
+            // Do not redraw under the cursor while the user is reading a hover tooltip.
+            if (!tooltipVisible())
+                render();
         }
         catch (error) {
             if (state.authenticated)
                 $("last-updated").textContent = error.message;
         }
+    }
+    function refreshNow() {
+        Object.values(state.chartCache).forEach((entry) => { entry.at = 0; });
+        return refresh();
     }
     $("login-form").addEventListener("submit", async (event) => { event.preventDefault(); $("login-error").textContent = ""; try {
         await api("/api/auth/login", { method: "POST", body: JSON.stringify({ username: $("username").value, password: $("password").value }) });
@@ -586,8 +854,8 @@
     document.querySelectorAll("[data-more-close]").forEach((item) => item.addEventListener("click", closeMoreSheet));
     document.addEventListener("keydown", (event) => { if (event.key === "Escape")
         closeMoreSheet(); });
-    $("refresh-button").addEventListener("click", refresh);
-    $("mobile-refresh-button").addEventListener("click", refresh);
+    $("refresh-button").addEventListener("click", refreshNow);
+    $("mobile-refresh-button").addEventListener("click", refreshNow);
     $("logout-button").addEventListener("click", () => logout(true));
     $("mobile-logout-button").addEventListener("click", () => logout(true));
     api("/api/auth/me").then(() => { state.authenticated = true; loginView(false); return refresh(); }).catch(() => loginView(true));

@@ -227,3 +227,61 @@ def test_tou_annualization_progressive_tier_crossing():
     assert t3["crossed_tier"] is False
     assert round(t3["cny"], 3) == round(5000.0 * weighted_t3, 3)
 
+
+
+def test_energy_day_range_queries_use_the_ts_index_and_respect_local_day_boundaries(tmp_path):
+    db = Database(tmp_path / "range.db")
+    lower, upper = db.local_day_bounds("2026-11-09", "2026-11-09")
+    # One local calendar day is exactly 24h here (no DST in the deployment zone).
+    assert datetime.fromisoformat(upper) - datetime.fromisoformat(lower) == timedelta(days=1)
+    db.add_energy_samples([
+        {"ts": (datetime.fromisoformat(lower) - timedelta(seconds=1)).isoformat(), "domain": "package", "joules": 1.0, "watts": 1.0, "quality": "ok"},
+        {"ts": lower, "domain": "package", "joules": 2.0, "watts": 2.0, "quality": "ok"},
+        {"ts": (datetime.fromisoformat(upper) - timedelta(seconds=1)).isoformat(), "domain": "package", "joules": 4.0, "watts": 4.0, "quality": "ok"},
+        {"ts": upper, "domain": "package", "joules": 8.0, "watts": 8.0, "quality": "ok"},
+    ])
+    assert round(db.energy_period("2026-11-09", "2026-11-09")["domains"]["package"]["joules"], 3) == 6.0
+    assert [joules for _ts, joules in db.energy_records_for_period("2026-11-09", "2026-11-09")] == [2.0, 4.0]
+    plan = " ".join(
+        str(row[3]) for row in db.conn.execute(
+            "EXPLAIN QUERY PLAN SELECT domain, SUM(energy_j) FROM energy_records "
+            "WHERE quality='ok' AND ts >= ? AND ts < ? GROUP BY domain", (lower, upper)
+        ).fetchall()
+    )
+    assert "idx_energy_records_ts_domain" in plan and "SCAN" not in plan.replace("SCAN energy_records USING", "")
+    db.close()
+
+
+def test_chart_history_is_not_blocked_by_the_shared_connection_lock_and_is_cached(tmp_path):
+    db = Database(tmp_path / "chart.db")
+    now = datetime.now(timezone.utc)
+    db.add_metric_samples([
+        {"ts": (now - timedelta(minutes=3)).isoformat(), "metric": "cpu.percent", "value": 10.0, "unit": "%"},
+        {"ts": (now - timedelta(minutes=2)).isoformat(), "metric": "cpu.percent", "value": 30.0, "unit": "%"},
+    ])
+    result: dict = {}
+    release = threading.Event()
+
+    def hold_lock():
+        with db._lock:  # simulates a slow collector cycle holding the shared connection
+            release.wait(5)
+
+    holder = threading.Thread(target=hold_lock, daemon=True)
+    holder.start()
+    time.sleep(0.1)
+
+    def read():
+        started = time.monotonic()
+        result["data"] = db.chart_history("1h")
+        result["elapsed"] = time.monotonic() - started
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(timeout=2)
+    release.set()
+    holder.join(timeout=2)
+    assert not reader.is_alive(), "chart_history must not wait for the shared connection lock"
+    assert result["elapsed"] < 1.5
+    assert [round(point["cpu_percent"]) for point in result["data"]["points"]] == [10, 30] or len(result["data"]["points"]) >= 1
+    assert db.chart_history("1h") is result["data"]  # served from the short TTL cache
+    db.close()

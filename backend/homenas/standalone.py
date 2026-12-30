@@ -17,12 +17,14 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
+from .apps import list_apps, resolve_download
 from .auth import AuthManager
 from .collector import Collector
 from .config import ADMIN_PASSWORD, DB_PATH, ELECTRICITY_PRICE_CNY_PER_KWH, ELECTRICITY_TARIFF_TIER, FRONTEND_DIR, HOST, PORT, SESSION_TTL_SECONDS, ensure_runtime_dir
 from .db import Database
 from .integrations import mihomo_rule_draft, mihomo_rule_toggle, mihomo_rules_apply, ping_target, select_mihomo_proxy
 from .power_cost import parse_period, period_cost, shanghai_tariff
+from .updates import apply_mihomo_update, check_updates, rollback_mihomo_update
 
 
 class Runtime:
@@ -175,6 +177,30 @@ class Handler(BaseHTTPRequestHandler):
             status = 200 if result.get("ok") else (403 if result.get("status") == "read-only" else 400)
             self.write_json(result, status)
             return
+        if path == "/api/updates/check":
+            if not self.require_user():
+                return
+            result = check_updates(force=True)
+            self.app_runtime.db.audit(self.token_user() or "admin", "updates.check", {"checked_at": result.get("checked_at")})
+            self.write_json(result)
+            return
+        if path == "/api/updates/mihomo/apply":
+            if not self.require_user():
+                return
+            body = self.json_body()
+            result = apply_mihomo_update(body.get("target_version"))
+            self.app_runtime.db.audit(self.token_user() or "admin", "updates.mihomo_apply", {"version": result.get("version"), "status": result.get("status")})
+            status = 200 if result.get("ok") else (403 if result.get("status") == "read-only" else 400)
+            self.write_json(result, status)
+            return
+        if path == "/api/updates/mihomo/rollback":
+            if not self.require_user():
+                return
+            result = rollback_mihomo_update()
+            self.app_runtime.db.audit(self.token_user() or "admin", "updates.mihomo_rollback", {"version": result.get("version"), "status": result.get("status")})
+            status = 200 if result.get("ok") else (403 if result.get("status") == "read-only" else 400)
+            self.write_json(result, status)
+            return
         self.write_json({"detail": "Not found"}, 404)
 
     def do_GET(self) -> None:
@@ -202,6 +228,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v1/services": "/api/services",
             "/api/v1/alerts": "/api/alerts",
             "/api/v1/history": "/api/history",
+            "/api/v1/updates": "/api/updates",
+            "/api/v1/apps": "/api/apps",
         }.get(path, path)
         if path == "/api/health":
             latest = self.app_runtime.collector.latest or {}
@@ -210,6 +238,35 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/auth/me":
             if self.require_user():
                 self.write_json({"user": self.token_user()})
+            return
+        if path == "/api/apps":
+            if not self.require_user():
+                return
+            self.write_json(list_apps())
+            return
+        if path.startswith("/api/apps/download/"):
+            if not self.require_user():
+                return
+            artifact_id = path[len("/api/apps/download/"):].strip("/")
+            resolved = resolve_download(artifact_id)
+            if not resolved:
+                self.write_json({"detail": "安装包不存在"}, 404)
+                return
+            file_path, filename, content_type = resolved
+            data = file_path.read_bytes()
+            self.app_runtime.db.audit(self.token_user() or "admin", "apps.download", {"artifact": artifact_id, "filename": filename, "bytes": len(data)})
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == "/api/updates":
+            if not self.require_user():
+                return
+            force = (query.get("force") or ["0"])[0] == "1"
+            self.write_json(check_updates(force=force))
             return
         if path == "/api/history":
             if not self.require_user():
