@@ -462,12 +462,16 @@
         const isRunning = !!(job && job.running);
         const canApply = !!helper.enabled && mihomo.update_available === true && !!mihomo.asset?.digest && !isRunning;
         const canRollback = !!helper.enabled && !!helper.has_backup && !isRunning;
-        const actionClass = state.updatesActionResult ? state.updatesActionResult.className : "ping-result muted";
+        const actionClass = state.updatesActionResult
+            ? state.updatesActionResult.className
+            : (mihomo.status === "check-failed" && mihomo.detail ? "ping-result failure" : "ping-result muted");
         const actionHtml = state.updatesActionResult
             ? state.updatesActionResult.html
-            : (helper.enabled
-                ? "受控更新 helper 已就绪：下载后将校验 SHA256、预检配置并在健康检查失败时自动回滚。"
-                : `当前仅开放只读检查（${esc(helper.reason || "受控更新 helper 未启用")}）。`);
+            : (mihomo.status === "check-failed" && mihomo.detail
+                ? `检查失败：${esc(mihomo.detail)}`
+                : (helper.enabled
+                    ? "受控更新 helper 已就绪：下载后将校验 SHA256、预检配置并在健康检查失败时自动回滚。"
+                    : `当前仅开放只读检查（${esc(helper.reason || "受控更新 helper 未启用")}）。`));
         const asset = mihomo.asset;
         const applyLabel = isRunning
             ? "正在下载并安装…"

@@ -47,6 +47,8 @@ API_USER = os.getenv("HOMENAS_API_USER", "hongxin")
 UPDATE_PROXY = os.getenv("HOMENAS_UPDATE_PROXY", "http://127.0.0.1:7897").strip()
 
 ALLOWED_API_PREFIX = "https://api.github.com/repos/MetaCubeX/mihomo/releases"
+ALLOWED_WEB_RELEASE_URL = "https://github.com/MetaCubeX/mihomo/releases/latest"
+ALLOWED_WEB_ASSETS_PREFIX = "https://github.com/MetaCubeX/mihomo/releases/expanded_assets/"
 ALLOWED_DOWNLOAD_PREFIX = "https://github.com/MetaCubeX/mihomo/releases/download/"
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:[-+._a-zA-Z0-9]{0,32})?$")
 SEMVER_RE = re.compile(r"v?(\d+\.\d+\.\d+)")
@@ -161,6 +163,55 @@ def _http_json(url: str, timeout: float = 15.0) -> Tuple[Optional[Dict[str, Any]
         return None, str(exc)
 
 
+def _fetch_web_release(target_version: Optional[str], timeout: float = 15.0) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Fallback to github.com web release pages when api.github.com is rate-limited."""
+    tag = str(target_version or "").strip()
+    opener = _proxy_opener()
+    if not tag:
+        req = Request(ALLOWED_WEB_RELEASE_URL, headers={"User-Agent": "HomeNAS-UpdateHelper/1.0", "Accept": "text/html"})
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                final_url = resp.geturl()
+        except (OSError, HTTPError, URLError) as exc:
+            return None, str(exc)
+        m = re.search(r"/releases/tag/([^/?#]+)", final_url or "")
+        if not m:
+            return None, f"无法从跳转地址解析版本: {final_url}"
+        tag = m.group(1).strip()
+    if not TAG_RE.match(tag):
+        return None, "目标版本号格式无效"
+
+    assets_url = f"{ALLOWED_WEB_ASSETS_PREFIX}{tag}"
+    req = Request(assets_url, headers={"User-Agent": "HomeNAS-UpdateHelper/1.0", "Accept": "text/html"})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+    except (OSError, HTTPError, URLError, UnicodeDecodeError) as exc:
+        return None, str(exc)
+
+    prefix = f"/MetaCubeX/mihomo/releases/download/{tag}/"
+    link_re = re.compile(re.escape(prefix) + r'([^"\s<>]+\.gz)')
+    sha_re = re.compile(r"sha256:([0-9a-f]{64})")
+    assets = []
+    seen = set()
+    matches = list(link_re.finditer(html))
+    for idx, match in enumerate(matches):
+        name = match.group(1)
+        if name in seen:
+            continue
+        seen.add(name)
+        end_bound = matches[idx + 1].start() if idx + 1 < len(matches) else min(len(html), match.end() + 2500)
+        chunk = html[match.end():end_bound]
+        sha_m = sha_re.search(chunk)
+        assets.append({
+            "name": name,
+            "browser_download_url": f"{ALLOWED_DOWNLOAD_PREFIX}{tag}/{name}",
+            "size": None,
+            "digest": f"sha256:{sha_m.group(1)}" if sha_m else None,
+        })
+    return {"tag_name": tag, "assets": assets}, None
+
+
 def _pick_asset(release: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     assets = release.get("assets")
     if not isinstance(assets, list):
@@ -233,9 +284,11 @@ def update_mihomo(target_version: Optional[str]) -> Dict[str, Any]:
         api_url = f"{ALLOWED_API_PREFIX}/tags/{target_version}" if target_version else f"{ALLOWED_API_PREFIX}/latest"
         release, err = _http_json(api_url)
         if not release:
-            detail = f"获取 Release 失败: {err}"
-            _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
-            return {"ok": False, "status": "release-fetch-failed", "detail": detail}
+            release, web_err = _fetch_web_release(target_version)
+            if not release:
+                detail = f"获取 Release 失败: {err or web_err}"
+                _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+                return {"ok": False, "status": "release-fetch-failed", "detail": detail}
         tag = str(release.get("tag_name") or "").strip()
         if not TAG_RE.match(tag):
             detail = "Release tag 无效"

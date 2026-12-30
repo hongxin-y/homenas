@@ -29,6 +29,9 @@ UPDATE_MUTATIONS_ENABLED = os.getenv("HOMENAS_ENABLE_UPDATE_MUTATIONS", "0") == 
 UPDATE_HELPER_SOCKET = os.getenv("HOMENAS_UPDATE_HELPER_SOCKET", "").strip()
 UPDATE_PROXY = os.getenv("HOMENAS_UPDATE_PROXY", "http://127.0.0.1:7897").strip()
 MIHOMO_RELEASE_URL = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
+MIHOMO_WEB_RELEASE_URL = "https://github.com/MetaCubeX/mihomo/releases/latest"
+MIHOMO_WEB_ASSETS_PREFIX = "https://github.com/MetaCubeX/mihomo/releases/expanded_assets/"
+MIHOMO_DOWNLOAD_PREFIX = "https://github.com/MetaCubeX/mihomo/releases/download/"
 TAILSCALE_STABLE_URL = "https://pkgs.tailscale.com/stable/?mode=json"
 CHECK_CACHE_TTL_SECONDS = 300.0
 DISK_CACHE_PATH = RUNTIME_DIR / "updates-cache.json"
@@ -100,6 +103,76 @@ def _http_json(url: str, timeout: float = 8.0) -> Tuple[Optional[Dict[str, Any]]
             except (OSError, HTTPError, URLError, ValueError, UnicodeDecodeError) as exc2:
                 return None, str(exc2)
         return None, str(exc)
+
+
+def _http_fetch(url: str, timeout: float = 8.0, accept: str = "text/html") -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    req = Request(
+        url,
+        headers={
+            "User-Agent": "HomeNAS-UpdateCheck/1.0",
+            "Accept": accept,
+        },
+        method="GET",
+    )
+    proxy = _proxy_reachable()
+    opener = build_opener(ProxyHandler({"http": proxy, "https": proxy})) if proxy else build_opener()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace"), resp.geturl(), None
+    except (OSError, HTTPError, URLError, ValueError, UnicodeDecodeError) as exc:
+        if proxy:
+            try:
+                with urlopen(req, timeout=timeout) as resp:
+                    return resp.read().decode("utf-8", errors="replace"), resp.geturl(), None
+            except (OSError, HTTPError, URLError, ValueError, UnicodeDecodeError) as exc2:
+                return None, None, str(exc2)
+        return None, None, str(exc)
+
+
+def _fetch_mihomo_web_release(target_version: Optional[str] = None, timeout: float = 8.0) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Fallback to github.com web release pages when api.github.com is rate-limited."""
+    tag = str(target_version or "").strip()
+    if not tag:
+        _, final_url, err = _http_fetch(MIHOMO_WEB_RELEASE_URL, timeout=timeout)
+        if not final_url:
+            return None, err or "无法访问 GitHub Releases 页面"
+        m = re.search(r"/releases/tag/([^/?#]+)", final_url)
+        if not m:
+            return None, f"无法从跳转地址解析版本: {final_url}"
+        tag = m.group(1).strip()
+    if not _TAG_RE.match(tag):
+        return None, f"无效的 Release tag: {tag}"
+
+    html, _, err = _http_fetch(f"{MIHOMO_WEB_ASSETS_PREFIX}{tag}", timeout=timeout)
+    if not html:
+        return None, err or "无法读取 Release 资产列表"
+
+    prefix = f"/MetaCubeX/mihomo/releases/download/{tag}/"
+    link_re = re.compile(re.escape(prefix) + r'([^"\s<>]+\.gz)')
+    sha_re = re.compile(r"sha256:([0-9a-f]{64})")
+    assets: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    matches = list(link_re.finditer(html))
+    for idx, match in enumerate(matches):
+        name = match.group(1)
+        if name in seen:
+            continue
+        seen.add(name)
+        end_bound = matches[idx + 1].start() if idx + 1 < len(matches) else min(len(html), match.end() + 2500)
+        chunk = html[match.end():end_bound]
+        sha_m = sha_re.search(chunk)
+        assets.append({
+            "name": name,
+            "browser_download_url": f"{MIHOMO_DOWNLOAD_PREFIX}{tag}/{name}",
+            "size": None,
+            "digest": f"sha256:{sha_m.group(1)}" if sha_m else None,
+        })
+    return {
+        "tag_name": tag,
+        "published_at": None,
+        "body": "",
+        "assets": assets,
+    }, None
 
 
 def select_mihomo_amd64_asset(release: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -294,6 +367,13 @@ def check_updates(force: bool = False) -> Dict[str, Any]:
 
         if f_gh is not None and f_ts is not None:
             rel, mihomo_err = f_gh.result()
+            if not rel:
+                web_rel, web_err = _fetch_mihomo_web_release(timeout=8.0)
+                if web_rel:
+                    rel = web_rel
+                    mihomo_err = None
+                elif web_err and mihomo_err:
+                    mihomo_err = f"{mihomo_err}（Web 回退亦失败: {web_err}）"
             if rel:
                 mihomo_latest = str(rel.get("tag_name") or "").strip() or None
                 mihomo_published = str(rel.get("published_at") or "").strip() or None
