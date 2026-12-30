@@ -396,7 +396,12 @@
                 app.web_url ? `<a class="ghost-button button-small app-link-btn" href="${esc(app.web_url)}" target="_blank" rel="noopener noreferrer">打开 Web 端 ↗</a>` : "",
                 ...extraDls.map((dl) => `<a class="ghost-button button-small app-link-btn" href="${esc(dl.url)}" download>${esc(dl.label)} (${bytes(dl.size_bytes)})</a>`),
             ].filter(Boolean).join("");
-            return `<article class="panel app-card"><div class="app-card-head"><div class="app-badge ${esc(app.accent || "")}">${esc(app.badge || "APP")}</div><div class="app-title-wrap"><h3>${esc(app.name)}</h3><p>${esc(app.category)}</p></div>${statusBadge}</div><p class="app-desc">${esc(app.description || "")}</p><div class="data-list">${metaRows}</div>${app.notes ? `<div class="notice">${esc(app.notes)}</div>` : ""}<div class="button-row app-actions">${actions || `<span class="muted">暂无可用安装包或入口</span>`}</div></article>`;
+            const iconFallback = { fin: "/static/icons/fin.svg", seafile: "/static/icons/seafile.webp", aippt: "/static/icons/aippt.png" };
+            const iconUrl = app.icon_url || iconFallback[app.id];
+            const iconHtml = iconUrl
+                ? `<img class="app-icon-img" src="${esc(iconUrl)}" alt="${esc(app.name)}" loading="lazy" />`
+                : `<div class="app-badge ${esc(app.accent || "")}">${esc(app.badge || "APP")}</div>`;
+            return `<article class="panel app-card"><div class="app-card-head">${iconHtml}<div class="app-title-wrap"><h3>${esc(app.name)}</h3><p>${esc(app.category)}</p></div>${statusBadge}</div><p class="app-desc">${esc(app.description || "")}</p><div class="data-list">${metaRows}</div>${app.notes ? `<div class="notice">${esc(app.notes)}</div>` : ""}<div class="button-row app-actions">${actions || `<span class="muted">暂无可用安装包或入口</span>`}</div></article>`;
         }).join("");
         return `<div class="page-grid"><div class="notice">直接从当前已登录的 HomeNAS 会话下载最新 APK / 客户端安装包；Web 入口通过 Tailscale HTTPS 访问。</div><div class="apps-grid">${cards}</div></div>`;
     }

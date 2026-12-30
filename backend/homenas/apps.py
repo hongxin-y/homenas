@@ -195,6 +195,7 @@ def list_apps() -> Dict[str, Any]:
         {
             "id": "fin",
             "badge": "FIN",
+            "icon_url": "/static/icons/fin.svg",
             "accent": "accent",
             "name": "本地账本",
             "category": "个人财务 · Android APP",
@@ -211,6 +212,7 @@ def list_apps() -> Dict[str, Any]:
         {
             "id": "seafile",
             "badge": "PAN",
+            "icon_url": "/static/icons/seafile.webp",
             "accent": "blue",
             "name": "私有云盘 (Seafile)",
             "category": "文件同步 · Web + Android + Windows",
@@ -227,6 +229,7 @@ def list_apps() -> Dict[str, Any]:
         {
             "id": "aippt",
             "badge": "PPT",
+            "icon_url": "/static/icons/aippt.png",
             "accent": "warn",
             "name": "AIPPT",
             "category": "AI 演示文稿 · Web + Android",

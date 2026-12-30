@@ -314,6 +314,7 @@ tbody tr.tier-selected .status-pill { margin-left: 6px; vertical-align: middle; 
 .app-card { display: flex; flex-direction: column; gap: 14px; }
 .app-card-head { display: flex; align-items: flex-start; gap: 12px; }
 .app-badge { display: grid; place-items: center; width: 42px; height: 42px; flex: 0 0 auto; border-radius: 10px; font-size: 12px; font-weight: 700; letter-spacing: .04em; color: #fffdf8; background: var(--brand); }
+.app-icon-img { width: 44px; height: 44px; flex: 0 0 auto; border-radius: 11px; object-fit: cover; box-shadow: 0 2px 8px rgba(42, 51, 48, .12); background: var(--surface-muted); }
 .app-badge.accent { background: var(--success); }
 .app-badge.blue { background: var(--info); }
 .app-badge.warn { background: var(--brand); }
