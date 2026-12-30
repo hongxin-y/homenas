@@ -297,6 +297,10 @@ def _helper_status() -> Dict[str, Any]:
         "has_backup": bool(res.get("has_backup")),
         "backup_version": res.get("backup_version"),
         "current_version": res.get("current_version"),
+        "tailscale_has_backup": bool(res.get("tailscale_has_backup")),
+        "tailscale_backup_version": res.get("tailscale_backup_version"),
+        "tailscale_current_version": res.get("tailscale_current_version"),
+        "job": res.get("job"),
         "reason": "受控更新 helper 已就绪",
     }
 
@@ -424,7 +428,7 @@ def check_updates(force: bool = False) -> Dict[str, Any]:
                 else "unknown"
             ),
             "detail": tailscale_err or tailscale_src,
-            "can_apply": False,
+            "can_apply": bool(helper.get("enabled") and tailscale_has_update is True),
         },
         seafile_item,
         homenas_item,
@@ -497,6 +501,35 @@ def rollback_mihomo_update() -> Dict[str, Any]:
     if not UPDATE_MUTATIONS_ENABLED or not UPDATE_HELPER_SOCKET:
         return {"ok": False, "status": "read-only", "detail": "更新回滚未启用：需配置受限 helper 与 HOMENAS_ENABLE_UPDATE_MUTATIONS=1"}
     res = _call_update_helper({"action": "rollback_mihomo"}, timeout=60.0)
+    if res.get("ok"):
+        with _CACHE_LOCK:
+            global _CHECK_CACHE
+            _CHECK_CACHE = None
+    return res
+
+
+def apply_tailscale_update(target_version: Optional[str] = None) -> Dict[str, Any]:
+    if not UPDATE_MUTATIONS_ENABLED or not UPDATE_HELPER_SOCKET:
+        return {"ok": False, "status": "read-only", "detail": "更新执行未启用：需配置受限 helper 与 HOMENAS_ENABLE_UPDATE_MUTATIONS=1"}
+    tag = str(target_version or "").strip()
+    if tag and not re.match(r"^\d+\.\d+\.\d+(?:[-+.~a-zA-Z0-9]{0,32})?$", tag):
+        return {"ok": False, "status": "invalid-version", "detail": "Tailscale 版本号格式无效"}
+    res = _call_update_helper({"action": "start_update_tailscale", "target_version": tag or None}, timeout=10.0)
+    if res.get("ok"):
+        with _CACHE_LOCK:
+            global _CHECK_CACHE
+            _CHECK_CACHE = None
+    return res
+
+
+def get_tailscale_update_progress() -> Dict[str, Any]:
+    return get_mihomo_update_progress()
+
+
+def rollback_tailscale_update() -> Dict[str, Any]:
+    if not UPDATE_MUTATIONS_ENABLED or not UPDATE_HELPER_SOCKET:
+        return {"ok": False, "status": "read-only", "detail": "更新回滚未启用：需配置受限 helper 与 HOMENAS_ENABLE_UPDATE_MUTATIONS=1"}
+    res = _call_update_helper({"action": "rollback_tailscale"}, timeout=120.0)
     if res.get("ok"):
         with _CACHE_LOCK:
             global _CHECK_CACHE

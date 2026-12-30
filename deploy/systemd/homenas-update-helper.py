@@ -40,6 +40,9 @@ TARGET_BIN = Path(os.getenv("HOMENAS_MIHOMO_BIN_PATH", "/usr/local/bin/mihomo"))
 CONFIG_DIR = Path(os.getenv("HOMENAS_MIHOMO_CONFIG_DIR", "/etc/mihomo"))
 CONFIG_PATH = Path(os.getenv("HOMENAS_MIHOMO_CONFIG_PATH", "/etc/mihomo/config.yaml"))
 BACKUP_DIR = Path(os.getenv("HOMENAS_UPDATE_BACKUP_DIR", "/var/lib/homenas/mihomo-bin-backups"))
+TAILSCALE_BACKUP_DIR = Path(os.getenv("HOMENAS_TAILSCALE_BACKUP_DIR", "/var/lib/homenas/tailscale-deb-backups"))
+TAILSCALE_SERVICE = os.getenv("HOMENAS_TAILSCALE_SERVICE", "tailscaled.service")
+TAILSCALE_APT_LIST = "sources.list.d/tailscale.list"
 CONTROLLER = os.getenv("HOMENAS_MIHOMO_CONTROLLER", "http://127.0.0.1:9090").rstrip("/")
 SECRET_FILE = os.getenv("HOMENAS_MIHOMO_SECRET_FILE", "").strip()
 SERVICE_NAME = os.getenv("HOMENAS_MIHOMO_SERVICE", "mihomo.service")
@@ -61,6 +64,7 @@ MAX_DOWNLOAD_BYTES = 120 * 1024 * 1024
 _UPDATE_LOCK = threading.Lock()
 _JOB_LOCK = threading.Lock()
 _JOB: Dict[str, Any] = {
+    "target": "mihomo",
     "running": False,
     "done": False,
     "ok": None,
@@ -121,6 +125,38 @@ def _backup_bin_path() -> Path:
     return BACKUP_DIR / "mihomo.bak"
 
 
+def _tailscale_backup_meta_path() -> Path:
+    return TAILSCALE_BACKUP_DIR / "tailscale.bak.json"
+
+
+def _current_tailscale_version() -> Optional[str]:
+    try:
+        res = subprocess.run(
+            ["/usr/bin/dpkg-query", "-W", "-f=${Version}", "tailscale"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if res.returncode == 0:
+            ver = (res.stdout or "").strip()
+            return ver or None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _tailscale_backup_info() -> Tuple[Optional[Path], Dict[str, Any]]:
+    meta: Dict[str, Any] = {}
+    if _tailscale_backup_meta_path().is_file():
+        try:
+            meta = json.loads(_tailscale_backup_meta_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = {}
+    deb_name = str(meta.get("file") or "").strip()
+    deb_path = (TAILSCALE_BACKUP_DIR / deb_name) if deb_name else None
+    if deb_path and deb_path.is_file():
+        return deb_path, meta
+    return None, {}
+
+
 def _status() -> Dict[str, Any]:
     bak = _backup_bin_path()
     meta: Dict[str, Any] = {}
@@ -129,12 +165,17 @@ def _status() -> Dict[str, Any]:
             meta = json.loads(_backup_meta_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
             meta = {}
+    ts_bak, ts_meta = _tailscale_backup_info()
     return {
         "ok": True,
         "current_version": _current_binary_version(),
         "has_backup": bak.is_file(),
         "backup_version": meta.get("version"),
         "backup_at": meta.get("backed_up_at"),
+        "tailscale_current_version": _current_tailscale_version(),
+        "tailscale_has_backup": ts_bak is not None,
+        "tailscale_backup_version": ts_meta.get("version"),
+        "tailscale_backup_at": ts_meta.get("backed_up_at"),
         "job": _get_job(),
     }
 
@@ -425,6 +466,7 @@ def start_update_mihomo(target_version: Optional[str]) -> Dict[str, Any]:
         if _JOB["running"]:
             return {"ok": True, "started": False, "status": "already-running", "detail": "更新任务正在进行中", "job": dict(_JOB)}
         _JOB.update({
+            "target": "mihomo",
             "running": True,
             "done": False,
             "ok": None,
@@ -458,6 +500,224 @@ def rollback_mihomo() -> Dict[str, Any]:
         return {"ok": True, "status": "rolled-back", "version": ver, "detail": f"已回滚至 {ver or '备份版本'} 并重启生效"}
 
 
+def _apt_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    if UPDATE_PROXY:
+        try:
+            from urllib.parse import urlsplit
+            parsed = urlsplit(UPDATE_PROXY)
+            with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 7897), timeout=0.2):
+                env["http_proxy"] = UPDATE_PROXY
+                env["https_proxy"] = UPDATE_PROXY
+                env["HTTP_PROXY"] = UPDATE_PROXY
+                env["HTTPS_PROXY"] = UPDATE_PROXY
+        except OSError:
+            pass
+    return env
+
+
+def _verify_tailscale_health(timeout_s: float = 20.0) -> Tuple[bool, str]:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        act = subprocess.run(["/usr/bin/systemctl", "is-active", TAILSCALE_SERVICE], capture_output=True, text=True, timeout=5, check=False)
+        if act.returncode == 0 and act.stdout.strip() == "active":
+            st = subprocess.run(["/usr/bin/tailscale", "status", "--json"], capture_output=True, text=True, timeout=5, check=False)
+            if st.returncode == 0:
+                try:
+                    data = json.loads(st.stdout or "{}")
+                    if data.get("BackendState") == "Running":
+                        return True, ""
+                except ValueError:
+                    pass
+        time.sleep(0.75)
+    return False, "tailscaled 健康检查超时（未进入 Running 状态）"
+
+
+def _apt_download_deb(pkg_spec: str, dest_dir: Path, env: Dict[str, str], report_progress: bool = False) -> Tuple[Optional[Path], Optional[str]]:
+    proc = subprocess.Popen(
+        ["/usr/bin/apt-get", "-o", "APT::Sandbox::User=root", "download", pkg_spec],
+        cwd=str(dest_dir),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    started = time.monotonic()
+    while proc.poll() is None:
+        if report_progress:
+            debs = list(dest_dir.glob("*.deb*"))
+            cur_bytes = sum(p.stat().st_size for p in debs if p.is_file())
+            elapsed = max(0.1, time.monotonic() - started)
+            _set_job(downloaded_bytes=cur_bytes, speed_bps=int(cur_bytes / elapsed))
+        time.sleep(0.25)
+    _, stderr = proc.communicate()
+    if proc.returncode != 0:
+        return None, (stderr or "apt-get download 失败").strip()
+    debs = sorted(dest_dir.glob("tailscale_*.deb"))
+    if not debs:
+        return None, "未找到下载的 tailscale .deb 安装包"
+    return debs[0], None
+
+
+def update_tailscale(target_version: Optional[str]) -> Dict[str, Any]:
+    with _UPDATE_LOCK:
+        ts_ver_re = re.compile(r"^\d+\.\d+\.\d+(?:[-+.~a-zA-Z0-9]{0,32})?$")
+        if target_version and not ts_ver_re.match(target_version):
+            detail = "Tailscale 目标版本号格式无效"
+            _set_job(target="tailscale", running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+            return {"ok": False, "status": "invalid-version", "detail": detail}
+
+        env = _apt_env()
+        cur_ver = _current_tailscale_version()
+
+        _set_job(
+            target="tailscale", running=True, done=False, ok=None, stage="fetch_release", step=1, total_steps=6,
+            message="正在备份当前版本并刷新 Tailscale APT 源…", downloaded_bytes=0, total_bytes=None,
+            percent=None, speed_bps=None, target_version=target_version, detail=None,
+        )
+        TAILSCALE_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(TAILSCALE_BACKUP_DIR, 0o700)
+        existing_bak, _ = _tailscale_backup_info()
+        if cur_ver and (existing_bak is None or existing_bak.name != f"tailscale_{cur_ver}_amd64.deb"):
+            with tempfile.TemporaryDirectory(prefix="homenas-ts-bak-") as bak_tmp:
+                bak_deb, _ = _apt_download_deb(f"tailscale={cur_ver}", Path(bak_tmp), env, report_progress=False)
+                if bak_deb and bak_deb.is_file():
+                    dst_bak = TAILSCALE_BACKUP_DIR / bak_deb.name
+                    shutil.copyfile(bak_deb, dst_bak)
+                    os.chmod(dst_bak, 0o600)
+                    _tailscale_backup_meta_path().write_text(
+                        json.dumps({"version": cur_ver, "file": bak_deb.name, "backed_up_at": datetime.now(timezone.utc).isoformat()}, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+
+        upd = subprocess.run(
+            [
+                "/usr/bin/apt-get",
+                "-o", "APT::Sandbox::User=root",
+                "-o", f"Dir::Etc::sourcelist={TAILSCALE_APT_LIST}",
+                "-o", "Dir::Etc::sourceparts=-",
+                "-o", "APT::Get::List-Cleanup=0",
+                "update",
+            ],
+            env=env, capture_output=True, text=True, timeout=60, check=False,
+        )
+        if upd.returncode != 0:
+            detail = f"刷新 Tailscale APT 源失败: {(upd.stderr or upd.stdout or '').strip()}"
+            _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+            return {"ok": False, "status": "apt-update-failed", "detail": detail}
+
+        pol = subprocess.run(["/usr/bin/apt-cache", "policy", "tailscale"], env=env, capture_output=True, text=True, timeout=15, check=False)
+        cand_match = re.search(r"Candidate:\s*(\S+)", pol.stdout or "")
+        candidate_ver = target_version or (cand_match.group(1).strip() if cand_match else None)
+        if not candidate_ver or candidate_ver == "(none)":
+            detail = "未能从 APT 源解析 Tailscale 候选版本"
+            _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+            return {"ok": False, "status": "candidate-missing", "detail": detail}
+        if cur_ver == candidate_ver:
+            detail = f"当前已是 {candidate_ver}，无需更新"
+            _set_job(running=False, done=True, ok=True, stage="succeeded", step=6, percent=100.0, message=detail, detail=detail)
+            return {"ok": True, "status": "up-to-date", "version": candidate_ver, "detail": detail}
+
+        pkg_spec = f"tailscale={candidate_ver}"
+        expected_size: Optional[int] = None
+        show = subprocess.run(["/usr/bin/apt-cache", "show", pkg_spec], env=env, capture_output=True, text=True, timeout=15, check=False)
+        size_m = re.search(r"^Size:\s*(\d+)", show.stdout or "", re.MULTILINE)
+        if size_m:
+            expected_size = int(size_m.group(1))
+
+        _set_job(
+            stage="downloading", step=2, target_version=candidate_ver,
+            total_bytes=expected_size, message=f"正在下载 tailscale {candidate_ver} 安装包…",
+        )
+        with tempfile.TemporaryDirectory(prefix="homenas-ts-upd-") as tmpdir:
+            new_deb, dl_err = _apt_download_deb(pkg_spec, Path(tmpdir), env, report_progress=True)
+            if not new_deb:
+                detail = f"下载 Tailscale 失败: {dl_err}"
+                _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+                return {"ok": False, "status": "download-failed", "detail": detail}
+
+            deb_size = new_deb.stat().st_size
+            _set_job(stage="verifying", step=3, downloaded_bytes=deb_size, total_bytes=deb_size, percent=100.0, speed_bps=None, message="APT GPG 与包完整性校验通过…")
+            _set_job(stage="installing", step=4, message=f"正在安装 tailscale {candidate_ver}…")
+            inst = subprocess.run(
+                ["/usr/bin/dpkg", "-i", "--force-confold", str(new_deb)],
+                env=env, capture_output=True, text=True, timeout=90, check=False,
+            )
+            if inst.returncode != 0:
+                detail = f"dpkg 安装失败: {(inst.stderr or inst.stdout or '').strip()}"
+                bak_deb, _ = _tailscale_backup_info()
+                if bak_deb:
+                    subprocess.run(["/usr/bin/dpkg", "-i", "--force-confold", str(bak_deb)], env=env, capture_output=True, timeout=90, check=False)
+                    subprocess.run(["/usr/bin/systemctl", "restart", TAILSCALE_SERVICE], capture_output=True, timeout=20, check=False)
+                _set_job(running=False, done=True, ok=False, stage="rolled_back" if bak_deb else "failed", message=detail, detail=detail)
+                return {"ok": False, "status": "install-failed", "detail": detail}
+
+            _set_job(stage="restarting", step=6, message="正在验证 tailscaled 服务与节点连通状态…")
+            subprocess.run(["/usr/bin/systemctl", "restart", TAILSCALE_SERVICE], capture_output=True, timeout=20, check=False)
+            ok, health_err = _verify_tailscale_health()
+            if not ok:
+                bak_deb, _ = _tailscale_backup_info()
+                if bak_deb:
+                    subprocess.run(["/usr/bin/dpkg", "-i", "--force-confold", str(bak_deb)], env=env, capture_output=True, timeout=90, check=False)
+                    subprocess.run(["/usr/bin/systemctl", "restart", TAILSCALE_SERVICE], capture_output=True, timeout=20, check=False)
+                    rb_ok, rb_err = _verify_tailscale_health()
+                    detail = f"新版健康检查失败（{health_err}），已自动回滚至 {cur_ver or '上一版本'}" + ("" if rb_ok else f"（回滚后异常: {rb_err}）")
+                    _set_job(running=False, done=True, ok=False, stage="rolled_back", message=detail, detail=detail)
+                    return {"ok": False, "status": "rolled-back", "detail": detail}
+                detail = f"新版健康检查失败（{health_err}），且无旧版 .deb 备份"
+                _set_job(running=False, done=True, ok=False, stage="failed", message=detail, detail=detail)
+                return {"ok": False, "status": "unhealthy", "detail": detail}
+
+        new_ver = _current_tailscale_version() or candidate_ver
+        detail = f"Tailscale 已更新至 {new_ver}，服务与节点连通性校验通过"
+        _set_job(running=False, done=True, ok=True, stage="succeeded", step=6, percent=100.0, message=detail, detail=detail)
+        return {"ok": True, "status": "updated", "previous_version": cur_ver, "version": new_ver, "detail": detail}
+
+
+def start_update_tailscale(target_version: Optional[str]) -> Dict[str, Any]:
+    with _JOB_LOCK:
+        if _JOB["running"]:
+            return {"ok": True, "started": False, "status": "already-running", "detail": "更新任务正在进行中", "job": dict(_JOB)}
+        _JOB.update({
+            "target": "tailscale",
+            "running": True,
+            "done": False,
+            "ok": None,
+            "stage": "fetch_release",
+            "step": 1,
+            "total_steps": 6,
+            "message": "正在启动 Tailscale 更新任务…",
+            "downloaded_bytes": 0,
+            "total_bytes": None,
+            "percent": None,
+            "speed_bps": None,
+            "target_version": target_version,
+            "detail": None,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        })
+        job_snap = dict(_JOB)
+    threading.Thread(target=update_tailscale, args=(target_version,), daemon=True).start()
+    return {"ok": True, "started": True, "status": "started", "detail": "已开始刷新源并下载 Tailscale", "job": job_snap}
+
+
+def rollback_tailscale() -> Dict[str, Any]:
+    with _UPDATE_LOCK:
+        bak_deb, meta = _tailscale_backup_info()
+        if not bak_deb:
+            return {"ok": False, "status": "no-backup", "detail": "没有可回滚的 Tailscale .deb 备份"}
+        env = _apt_env()
+        inst = subprocess.run(["/usr/bin/dpkg", "-i", "--force-confold", str(bak_deb)], env=env, capture_output=True, text=True, timeout=90, check=False)
+        if inst.returncode != 0:
+            return {"ok": False, "status": "rollback-failed", "detail": f"dpkg 回滚失败: {(inst.stderr or inst.stdout or '').strip()}"}
+        subprocess.run(["/usr/bin/systemctl", "restart", TAILSCALE_SERVICE], capture_output=True, timeout=20, check=False)
+        ok, err = _verify_tailscale_health()
+        if not ok:
+            return {"ok": False, "status": "rollback-unhealthy", "detail": f"已恢复旧版安装包，但健康检查异常: {err}"}
+        ver = _current_tailscale_version() or meta.get("version")
+        return {"ok": True, "status": "rolled-back", "version": ver, "detail": f"已回滚至 Tailscale {ver or '备份版本'} 并恢复在线"}
+
+
 class UpdateHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         raw = self.rfile.readline(4096)
@@ -475,6 +735,10 @@ class UpdateHandler(socketserver.StreamRequestHandler):
             self._reply(update_mihomo(payload.get("target_version")))
         elif action == "rollback_mihomo":
             self._reply(rollback_mihomo())
+        elif action == "start_update_tailscale":
+            self._reply(start_update_tailscale(payload.get("target_version")))
+        elif action == "rollback_tailscale":
+            self._reply(rollback_tailscale())
         else:
             self._reply({"ok": False, "status": "unknown-action", "detail": "不支持的操作"})
 

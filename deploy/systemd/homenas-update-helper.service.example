@@ -1,5 +1,5 @@
 [Unit]
-Description=HomeNAS restricted Mihomo Core binary update helper
+Description=HomeNAS restricted Mihomo Core and Tailscale update helper
 Wants=network-online.target
 After=network-online.target mihomo.service
 
@@ -11,13 +11,13 @@ ExecStart=/usr/bin/python3 /usr/local/libexec/homenas-update-helper.py
 Restart=on-failure
 RestartSec=3s
 
-CapabilityBoundingSet=CAP_CHOWN
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID
 AmbientCapabilities=
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/usr/local/bin /var/lib/homenas
+ReadWritePaths=/usr/local/bin /var/lib/homenas /usr/bin /usr/sbin /usr/lib/systemd/system /etc/default /var/lib/dpkg /var/lib/apt /var/cache/apt /var/log /var/lib/tailscale
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RuntimeDirectory=homenas-update
 RuntimeDirectoryMode=0755
@@ -30,6 +30,7 @@ Environment=HOMENAS_MIHOMO_BIN_PATH=/usr/local/bin/mihomo
 Environment=HOMENAS_MIHOMO_CONFIG_DIR=/etc/mihomo
 Environment=HOMENAS_MIHOMO_CONFIG_PATH=/etc/mihomo/config.yaml
 Environment=HOMENAS_UPDATE_BACKUP_DIR=/var/lib/homenas/mihomo-bin-backups
+Environment=HOMENAS_TAILSCALE_BACKUP_DIR=/var/lib/homenas/tailscale-deb-backups
 Environment=HOMENAS_MIHOMO_CONTROLLER=http://127.0.0.1:9090
 Environment=HOMENAS_MIHOMO_SERVICE=mihomo.service
 Environment=HOMENAS_API_USER=hongxin

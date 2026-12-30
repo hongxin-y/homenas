@@ -487,6 +487,11 @@ tbody tr.tier-selected .status-pill { margin-left: 6px; vertical-align: middle; 
   .node-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
 }
 
+.update-row-selectable { cursor: pointer; transition: background-color .15s ease; }
+.update-row-selectable:hover td { background: var(--surface-muted); }
+.update-row-active td { background: var(--brand-wash); }
+.update-row-active td:first-child { box-shadow: inset 3px 0 0 var(--brand); }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }

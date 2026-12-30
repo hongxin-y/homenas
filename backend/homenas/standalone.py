@@ -24,7 +24,15 @@ from .config import ADMIN_PASSWORD, DB_PATH, ELECTRICITY_PRICE_CNY_PER_KWH, ELEC
 from .db import Database
 from .integrations import mihomo_rule_draft, mihomo_rule_toggle, mihomo_rules_apply, ping_target, select_mihomo_proxy
 from .power_cost import parse_period, period_cost, shanghai_tariff
-from .updates import apply_mihomo_update, check_updates, get_mihomo_update_progress, rollback_mihomo_update
+from .updates import (
+    apply_mihomo_update,
+    apply_tailscale_update,
+    check_updates,
+    get_mihomo_update_progress,
+    get_tailscale_update_progress,
+    rollback_mihomo_update,
+    rollback_tailscale_update,
+)
 
 
 class Runtime:
@@ -201,6 +209,23 @@ class Handler(BaseHTTPRequestHandler):
             status = 200 if result.get("ok") else (403 if result.get("status") == "read-only" else 400)
             self.write_json(result, status)
             return
+        if path == "/api/updates/tailscale/apply":
+            if not self.require_user():
+                return
+            body = self.json_body()
+            result = apply_tailscale_update(body.get("target_version"))
+            self.app_runtime.db.audit(self.token_user() or "admin", "updates.tailscale_apply", {"version": result.get("version"), "status": result.get("status")})
+            status = 200 if result.get("ok") else (403 if result.get("status") == "read-only" else 400)
+            self.write_json(result, status)
+            return
+        if path == "/api/updates/tailscale/rollback":
+            if not self.require_user():
+                return
+            result = rollback_tailscale_update()
+            self.app_runtime.db.audit(self.token_user() or "admin", "updates.tailscale_rollback", {"version": result.get("version"), "status": result.get("status")})
+            status = 200 if result.get("ok") else (403 if result.get("status") == "read-only" else 400)
+            self.write_json(result, status)
+            return
         self.write_json({"detail": "Not found"}, 404)
 
     def do_GET(self) -> None:
@@ -266,6 +291,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self.require_user():
                 return
             self.write_json(get_mihomo_update_progress())
+            return
+        if path == "/api/updates/tailscale/progress":
+            if not self.require_user():
+                return
+            self.write_json(get_tailscale_update_progress())
             return
         if path == "/api/updates":
             if not self.require_user():

@@ -23,6 +23,7 @@
     updatesActionResult: BannerState;
     updateJob: any | null;
     updateConfirmPending: boolean;
+    selectedUpdateTarget: "mihomo" | "tailscale";
     appsData: any | null;
     appsLoading: boolean;
   } = {
@@ -46,6 +47,7 @@
     updatesActionResult: null,
     updateJob: null,
     updateConfirmPending: false,
+    selectedUpdateTarget: "mihomo",
     appsData: null,
     appsLoading: false,
   };
@@ -427,28 +429,46 @@
     const tailscale = items.find((i) => i.id === "tailscale") || {};
     const seafile = items.find((i) => i.id === "seafile") || {};
     const helper = upd.helper || {};
+    const selectedId: "mihomo" | "tailscale" = state.selectedUpdateTarget === "tailscale" ? "tailscale" : "mihomo";
+    const isTs = selectedId === "tailscale";
+    const activeItem = isTs ? tailscale : mihomo;
     const job = state.updateJob || (helper.job && helper.job.stage !== "idle" ? helper.job : null);
     const isRunning = !!(job && job.running);
-    const canApply = !!helper.enabled && mihomo.update_available === true && !!mihomo.asset?.digest && !isRunning;
-    const canRollback = !!helper.enabled && !!helper.has_backup && !isRunning;
+    const canApply = isTs
+      ? (!!helper.enabled && tailscale.update_available === true && !isRunning)
+      : (!!helper.enabled && mihomo.update_available === true && !!mihomo.asset?.digest && !isRunning);
+    const hasBackup = isTs ? !!helper.tailscale_has_backup : !!helper.has_backup;
+    const backupVersion = isTs ? helper.tailscale_backup_version : helper.backup_version;
+    const canRollback = !!helper.enabled && hasBackup && !isRunning;
     const actionClass = state.updatesActionResult
       ? state.updatesActionResult.className
-      : (mihomo.status === "check-failed" && mihomo.detail ? "ping-result failure" : "ping-result muted");
+      : (activeItem.status === "check-failed" && activeItem.detail ? "ping-result failure" : "ping-result muted");
     const actionHtml = state.updatesActionResult
       ? state.updatesActionResult.html
-      : (mihomo.status === "check-failed" && mihomo.detail
-        ? `检查失败：${esc(mihomo.detail)}`
+      : (activeItem.status === "check-failed" && activeItem.detail
+        ? `检查失败：${esc(activeItem.detail)}`
         : (helper.enabled
-          ? "受控更新 helper 已就绪：下载后将校验 SHA256、预检配置并在健康检查失败时自动回滚。"
+          ? (isTs
+            ? "受控更新 helper 已就绪：将仅刷新 Tailscale 官方 APT 源、备份当前 .deb 并校验节点恢复在线。"
+            : "受控更新 helper 已就绪：下载后将校验 SHA256、预检配置并在健康检查失败时自动回滚。")
           : `当前仅开放只读检查（${esc(helper.reason || "受控更新 helper 未启用")}）。`));
     const asset = mihomo.asset;
     const applyLabel = isRunning
-      ? "正在下载并安装…"
+      ? (job?.target === "tailscale" ? "正在更新 Tailscale…" : "正在下载并安装…")
       : state.updateConfirmPending
-        ? `再次点击确认更新至 ${esc(mihomo.latest_version || "最新")}`
-        : (mihomo.update_available === false ? "已是最新版本" : helper.enabled ? `下载并更新至 ${esc(mihomo.latest_version || "最新")}` : "只读：未启用受控 helper");
-    const cancelBtn = state.updateConfirmPending && !isRunning ? `<button type="button" id="updates-mihomo-cancel" class="ghost-button button-small">取消</button>` : "";
-    return `<div class="page-grid"><div class="metrics-grid">${metricCard("Mihomo Core", esc(mihomo.current_version || "Unavailable"), mihomo.latest_version ? `最新 ${esc(mihomo.latest_version)}` : esc(mihomo.detail || "未获取最新"), mihomo.update_available ? "warn" : "accent")}${metricCard("Tailscale", esc(tailscale.current_version || "Unavailable"), tailscale.latest_version ? `最新 ${esc(tailscale.latest_version)}` : esc(tailscale.detail || "未获取最新"), tailscale.update_available ? "warn" : "blue")}${metricCard("Seafile", esc(seafile.current_version || "Unavailable"), esc(seafile.detail || "Docker"), "blue")}${metricCard("更新通道", helper.enabled ? "已就绪" : "仅检查", esc(helper.reason || "只读检查"), helper.enabled ? "accent" : "")}</div><section class="panel"><div class="panel-head"><div><h3>Mihomo Core 受控更新</h3><p>仅从官方 MetaCubeX/mihomo Release 下载并校验 SHA256；替换前先执行配置预检，重启失败自动回滚。</p></div>${updateStatusPill(mihomo.status)}</div><div class="data-list"><div class="data-row"><span>当前版本</span><strong>${esc(mihomo.current_version || "Unavailable")}</strong></div><div class="data-row"><span>官方最新</span><strong>${esc(mihomo.latest_version || "Unavailable")}</strong></div><div class="data-row"><span>发布时间</span><strong>${mihomo.published_at ? esc(new Date(mihomo.published_at).toLocaleString("zh-CN", { hour12: false })) : "Unavailable"}</strong></div><div class="data-row"><span>安装包 / SHA256</span><strong>${asset ? `${esc(asset.name)} · ${asset.digest ? "已提供摘要" : "无摘要"}` : "Unavailable"}</strong></div><div class="data-row"><span>可回滚备份</span><strong>${helper.has_backup ? esc(helper.backup_version || "已保留上一版本") : "暂无"}</strong></div></div><div class="button-row"><button type="button" id="updates-check-btn" class="ghost-button button-small" ${state.updatesLoading || isRunning ? "disabled" : ""}>${state.updatesLoading ? "检查中…" : "立即检查"}</button><button type="button" id="updates-mihomo-apply" class="primary-button button-small" data-target-version="${esc(mihomo.latest_version || "")}" ${canApply ? "" : "disabled"}>${applyLabel}</button>${cancelBtn}<button type="button" id="updates-mihomo-rollback" class="ghost-button button-small" ${canRollback ? "" : "disabled"}>回滚上一版本</button></div>${renderUpdateProgress(job)}<div id="updates-action-result" class="${actionClass}">${actionHtml}</div>${mihomo.release_notes ? `<details class="release-notes"><summary>查看 ${esc(mihomo.latest_version || "最新")} 更新说明</summary><pre>${esc(mihomo.release_notes)}</pre></details>` : ""}</section><section class="panel"><div class="panel-head"><div><h3>基础设施版本清单</h3><p>上次检查：${upd.checked_at ? esc(new Date(upd.checked_at).toLocaleString("zh-CN", { hour12: false })) : "—"}</p></div></div><div class="table-wrap"><table class="wide-table"><thead><tr><th>组件</th><th>安装方式</th><th>当前版本</th><th>上游最新</th><th>状态</th><th>说明</th></tr></thead><tbody>${items.map((item) => `<tr><td><strong>${esc(item.name)}</strong></td><td>${esc(item.install_mode)}</td><td>${esc(item.current_version || "Unavailable")}</td><td>${esc(item.latest_version || "—")}</td><td>${updateStatusPill(item.status)}</td><td>${esc(item.detail || "—")}</td></tr>`).join("")}</tbody></table></div></section></div>`;
+        ? `再次点击确认更新至 ${esc(activeItem.latest_version || "最新")}`
+        : (activeItem.update_available === false ? "已是最新版本" : helper.enabled ? `下载并更新至 ${esc(activeItem.latest_version || "最新")}` : "只读：未启用受控 helper");
+    const cancelBtn = state.updateConfirmPending && !isRunning ? `<button type="button" id="updates-cancel-btn" class="ghost-button button-small">取消</button>` : "";
+    const detailRows = isTs
+      ? `<div class="data-row"><span>当前版本</span><strong>${esc(tailscale.current_version || "Unavailable")}</strong></div><div class="data-row"><span>官方最新</span><strong>${esc(tailscale.latest_version || "Unavailable")}</strong></div><div class="data-row"><span>更新通道</span><strong>APT 官方源 · tailscale-archive-keyring</strong></div><div class="data-row"><span>配置与状态</span><strong>保留 /etc/default/tailscaled · 校验 Running</strong></div><div class="data-row"><span>可回滚备份</span><strong>${hasBackup ? esc(backupVersion || "已保留上一版本 .deb") : "暂无"}</strong></div>`
+      : `<div class="data-row"><span>当前版本</span><strong>${esc(mihomo.current_version || "Unavailable")}</strong></div><div class="data-row"><span>官方最新</span><strong>${esc(mihomo.latest_version || "Unavailable")}</strong></div><div class="data-row"><span>发布时间</span><strong>${mihomo.published_at ? esc(new Date(mihomo.published_at).toLocaleString("zh-CN", { hour12: false })) : "Unavailable"}</strong></div><div class="data-row"><span>安装包 / SHA256</span><strong>${asset ? `${esc(asset.name)} · ${asset.digest ? "已提供摘要" : "无摘要"}` : "Unavailable"}</strong></div><div class="data-row"><span>可回滚备份</span><strong>${hasBackup ? esc(backupVersion || "已保留上一版本") : "暂无"}</strong></div>`;
+    const activeJob = job && (!job.target || job.target === selectedId) ? job : null;
+    return `<div class="page-grid"><div class="metrics-grid">${metricCard("Mihomo Core", esc(mihomo.current_version || "Unavailable"), mihomo.latest_version ? `最新 ${esc(mihomo.latest_version)}` : esc(mihomo.detail || "未获取最新"), mihomo.update_available ? "warn" : "accent")}${metricCard("Tailscale", esc(tailscale.current_version || "Unavailable"), tailscale.latest_version ? `最新 ${esc(tailscale.latest_version)}` : esc(tailscale.detail || "未获取最新"), tailscale.update_available ? "warn" : "blue")}${metricCard("Seafile", esc(seafile.current_version || "Unavailable"), esc(seafile.detail || "Docker"), "blue")}${metricCard("更新通道", helper.enabled ? "已就绪" : "仅检查", esc(helper.reason || "只读检查"), helper.enabled ? "accent" : "")}</div><section class="panel"><div class="panel-head"><div><h3>${isTs ? "Tailscale 受控更新" : "Mihomo Core 受控更新"}</h3><p>${isTs ? "仅从官方 Tailscale APT 源单包升级 tailscale，保留现有配置并在节点离线或超时时自动回滚。" : "仅从官方 MetaCubeX/mihomo Release 下载并校验 SHA256；替换前先执行配置预检，重启失败自动回滚。"}</p></div>${updateStatusPill(activeItem.status)}</div><div class="data-list">${detailRows}</div><div class="button-row"><button type="button" id="updates-check-btn" class="ghost-button button-small" ${state.updatesLoading || isRunning ? "disabled" : ""}>${state.updatesLoading ? "检查中…" : "立即检查"}</button><button type="button" id="updates-apply-btn" class="primary-button button-small" data-update-target="${selectedId}" data-target-version="${esc(activeItem.latest_version || "")}" ${canApply ? "" : "disabled"}>${applyLabel}</button>${cancelBtn}<button type="button" id="updates-rollback-btn" class="ghost-button button-small" data-update-target="${selectedId}" ${canRollback ? "" : "disabled"}>回滚上一版本</button></div>${renderUpdateProgress(activeJob)}<div id="updates-action-result" class="${actionClass}">${actionHtml}</div>${!isTs && mihomo.release_notes ? `<details class="release-notes"><summary>查看 ${esc(mihomo.latest_version || "最新")} 更新说明</summary><pre>${esc(mihomo.release_notes)}</pre></details>` : ""}</section><section class="panel"><div class="panel-head"><div><h3>基础设施版本清单</h3><p>点击 Mihomo Core 或 Tailscale 行可切换上方受控更新对象 · 上次检查：${upd.checked_at ? esc(new Date(upd.checked_at).toLocaleString("zh-CN", { hour12: false })) : "—"}</p></div></div><div class="table-wrap"><table class="wide-table"><thead><tr><th>组件</th><th>安装方式</th><th>当前版本</th><th>上游最新</th><th>状态</th><th>说明</th></tr></thead><tbody>${items.map((item) => {
+      const selectable = item.id === "mihomo" || item.id === "tailscale";
+      const rowClass = selectable ? (selectedId === item.id ? "update-row-selectable update-row-active" : "update-row-selectable") : "";
+      const rowAttr = selectable ? ` data-select-update="${esc(item.id)}"` : "";
+      return `<tr class="${rowClass}"${rowAttr}><td><strong>${esc(item.name)}</strong></td><td>${esc(item.install_mode)}</td><td>${esc(item.current_version || "Unavailable")}</td><td>${esc(item.latest_version || "—")}</td><td>${updateStatusPill(item.status)}</td><td>${esc(item.detail || "—")}</td></tr>`;
+    }).join("")}</tbody></table></div></section></div>`;
   }
 
   function pageContent(page: string, data: any) {
@@ -577,40 +597,53 @@
     draftButton?.addEventListener("click", async () => { if (!draftInput || !draftResult) return; draftButton.setAttribute("disabled", "true"); try { const result = await api("/api/vpn/mihomo/rules/draft", { method: "POST", body: JSON.stringify({ rules: draftInput.value.split("\n") }) }); setBanner(draftResult, "mihomoDraftResult", `ping-result ${result.ok ? "success" : "failure"}`, esc(result.ok ? `规则通过校验，共 ${result.count} 条。${result.apply_enabled ? "现在可以保存并重载 Mihomo。" : "当前仍为只读。"}` : (result.errors || []).join("；") || "规则格式无效")); } catch (error: any) { setBanner(draftResult, "mihomoDraftResult", "ping-result failure", esc(error.message || "规则校验失败")); } finally { draftButton.removeAttribute("disabled"); } });
     applyButton?.addEventListener("click", async () => { if (!draftInput || !draftResult) return; if (!window.confirm("这会备份并写回 Mihomo 配置，然后请求 reload。继续吗？")) return; applyButton.setAttribute("disabled", "true"); setBanner(draftResult, "mihomoDraftResult", "ping-result muted", "正在备份、写回并重载 Mihomo…"); try { const result = await api("/api/vpn/mihomo/rules/apply", { method: "POST", body: JSON.stringify({ rules: draftInput.value.split("\n") }) }); state.vpnDraft = null; setBanner(draftResult, "mihomoDraftResult", "ping-result success", esc(`${result.detail || "规则已写回"} 备份：${result.backup || "已创建"}`)); await refresh(); } catch (error: any) { setBanner(draftResult, "mihomoDraftResult", "ping-result failure", esc(error.message || "规则写回失败")); } finally { applyButton.removeAttribute("disabled"); } });
     const checkUpdatesBtn = document.getElementById("updates-check-btn");
-    const applyUpdateBtn = document.getElementById("updates-mihomo-apply") as HTMLButtonElement | null;
-    const cancelUpdateBtn = document.getElementById("updates-mihomo-cancel") as HTMLButtonElement | null;
-    const rollbackUpdateBtn = document.getElementById("updates-mihomo-rollback") as HTMLButtonElement | null;
+    const applyUpdateBtn = document.getElementById("updates-apply-btn") as HTMLButtonElement | null;
+    const cancelUpdateBtn = document.getElementById("updates-cancel-btn") as HTMLButtonElement | null;
+    const rollbackUpdateBtn = document.getElementById("updates-rollback-btn") as HTMLButtonElement | null;
     const updateActionResult = document.getElementById("updates-action-result");
+    document.querySelectorAll<HTMLElement>("[data-select-update]").forEach((row) => row.addEventListener("click", () => {
+      const target = row.dataset.selectUpdate === "tailscale" ? "tailscale" : "mihomo";
+      if (state.selectedUpdateTarget === target) return;
+      state.selectedUpdateTarget = target;
+      state.updateConfirmPending = false;
+      state.updatesActionResult = null;
+      render();
+    }));
     checkUpdatesBtn?.addEventListener("click", () => { void loadUpdates(true); });
     cancelUpdateBtn?.addEventListener("click", () => { state.updateConfirmPending = false; render(); });
     applyUpdateBtn?.addEventListener("click", async () => {
+      const target = applyUpdateBtn.dataset.updateTarget === "tailscale" ? "tailscale" : "mihomo";
       const targetVersion = applyUpdateBtn.dataset.targetVersion || "";
       if (!state.updateConfirmPending) {
         state.updateConfirmPending = true;
-        setBanner(updateActionResult, "updatesActionResult", "ping-result muted", `请再次点击红色按钮确认下载并更新至 ${esc(targetVersion || "最新版本")}（将校验 SHA256、预检配置并自动备份）。`);
+        const confirmHint = target === "tailscale"
+          ? `请再次点击红色按钮确认更新 Tailscale 至 ${esc(targetVersion || "最新版本")}（将备份当前 .deb、保留配置并重启 tailscaled，期间隧道会短暂断连几秒）。`
+          : `请再次点击红色按钮确认下载并更新至 ${esc(targetVersion || "最新版本")}（将校验 SHA256、预检配置并自动备份）。`;
+        setBanner(updateActionResult, "updatesActionResult", "ping-result muted", confirmHint);
         render();
         return;
       }
       state.updateConfirmPending = false;
-      state.updateJob = { running: true, done: false, ok: null, stage: "fetch_release", step: 1, total_steps: 6, message: "正在启动更新任务…", percent: 5 };
+      state.updateJob = { target, running: true, done: false, ok: null, stage: "fetch_release", step: 1, total_steps: 6, message: "正在启动更新任务…", percent: 5 };
       setBanner(updateActionResult, "updatesActionResult", "ping-result muted", "正在下载并安装，下方可查看实时进度…");
       render();
       try {
-        const res = await api("/api/updates/mihomo/apply", { method: "POST", body: JSON.stringify({ target_version: targetVersion || null }) });
+        const res = await api(`/api/updates/${target}/apply`, { method: "POST", body: JSON.stringify({ target_version: targetVersion || null }) });
         if (res.job) state.updateJob = res.job;
         render();
-        startUpdatePolling();
+        startUpdatePolling(target);
       } catch (error: any) {
         state.updateJob = null;
-        setBanner(updateActionResult, "updatesActionResult", "ping-result failure", esc(error.message || "启动 Mihomo 更新失败"));
+        setBanner(updateActionResult, "updatesActionResult", "ping-result failure", esc(error.message || "启动更新失败"));
         render();
       }
     });
     rollbackUpdateBtn?.addEventListener("click", async () => {
+      const target = rollbackUpdateBtn.dataset.updateTarget === "tailscale" ? "tailscale" : "mihomo";
       rollbackUpdateBtn.disabled = true;
-      setBanner(updateActionResult, "updatesActionResult", "ping-result muted", "正在恢复备份并重启 Mihomo…");
+      setBanner(updateActionResult, "updatesActionResult", "ping-result muted", `正在恢复备份并重启 ${target === "tailscale" ? "Tailscale" : "Mihomo"}…`);
       try {
-        const res = await api("/api/updates/mihomo/rollback", { method: "POST", body: "{}" });
+        const res = await api(`/api/updates/${target}/rollback`, { method: "POST", body: "{}" });
         setBanner(updateActionResult, "updatesActionResult", "ping-result success", esc(res.detail || "已回滚并重启"));
         await loadUpdates(true);
       } catch (error: any) {
@@ -655,11 +688,11 @@
       updatePollTimer = null;
     }
   }
-  function startUpdatePolling() {
+  function startUpdatePolling(target: "mihomo" | "tailscale" = "mihomo") {
     stopUpdatePolling();
     updatePollTimer = window.setInterval(async () => {
       try {
-        const res = await api("/api/updates/mihomo/progress");
+        const res = await api(`/api/updates/${target}/progress`);
         if (res.job) {
           state.updateJob = res.job;
           if (res.job.done) {

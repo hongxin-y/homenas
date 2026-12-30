@@ -17,7 +17,15 @@ from .config import ADMIN_PASSWORD, DB_PATH, ELECTRICITY_PRICE_CNY_PER_KWH, ELEC
 from .db import Database
 from .integrations import mihomo_rule_draft, mihomo_rule_toggle, mihomo_rules_apply, ping_target, select_mihomo_proxy
 from .power_cost import parse_period, period_cost, shanghai_tariff
-from .updates import apply_mihomo_update, check_updates, get_mihomo_update_progress, rollback_mihomo_update
+from .updates import (
+    apply_mihomo_update,
+    apply_tailscale_update,
+    check_updates,
+    get_mihomo_update_progress,
+    get_tailscale_update_progress,
+    rollback_mihomo_update,
+    rollback_tailscale_update,
+)
 
 
 class LoginRequest(BaseModel):
@@ -260,6 +268,31 @@ async def run_mihomo_update(payload: MihomoUpdateApplyRequest, request: Request,
 async def run_mihomo_rollback(request: Request, user: str = Depends(current_user)) -> Dict[str, Any]:
     result = await asyncio.to_thread(rollback_mihomo_update)
     request.app.state.db.audit(user, "updates.mihomo_rollback", {"version": result.get("version"), "status": result.get("status")})
+    if not result.get("ok"):
+        status = 403 if result.get("status") == "read-only" else 400
+        raise HTTPException(status_code=status, detail=result.get("detail") or "回滚失败")
+    return result
+
+
+@app.get("/api/updates/tailscale/progress")
+async def get_tailscale_progress(request: Request, user: str = Depends(current_user)) -> Dict[str, Any]:
+    return await asyncio.to_thread(get_tailscale_update_progress)
+
+
+@app.post("/api/updates/tailscale/apply")
+async def run_tailscale_update(payload: MihomoUpdateApplyRequest, request: Request, user: str = Depends(current_user)) -> Dict[str, Any]:
+    result = await asyncio.to_thread(apply_tailscale_update, payload.target_version)
+    request.app.state.db.audit(user, "updates.tailscale_apply", {"version": result.get("version"), "status": result.get("status")})
+    if not result.get("ok"):
+        status = 403 if result.get("status") == "read-only" else 400
+        raise HTTPException(status_code=status, detail=result.get("detail") or "更新失败")
+    return result
+
+
+@app.post("/api/updates/tailscale/rollback")
+async def run_tailscale_rollback(request: Request, user: str = Depends(current_user)) -> Dict[str, Any]:
+    result = await asyncio.to_thread(rollback_tailscale_update)
+    request.app.state.db.audit(user, "updates.tailscale_rollback", {"version": result.get("version"), "status": result.get("status")})
     if not result.get("ok"):
         status = 403 if result.get("status") == "read-only" else 400
         raise HTTPException(status_code=status, detail=result.get("detail") or "回滚失败")
