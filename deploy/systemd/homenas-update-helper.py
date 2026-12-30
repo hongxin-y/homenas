@@ -316,6 +316,7 @@ def main() -> None:
     if SOCKET_PATH.exists():
         SOCKET_PATH.unlink()
     server = UnixServer(str(SOCKET_PATH), UpdateHandler)
+    os.chmod(SOCKET_PATH, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IWGRP)
     try:
         import pwd
         uid = pwd.getpwnam(API_USER).pw_uid
@@ -323,7 +324,6 @@ def main() -> None:
         os.chown(SOCKET_PATH, uid, gid)
     except KeyError:
         pass
-    os.chmod(SOCKET_PATH, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IWGRP)
     try:
         server.serve_forever()
     finally:
