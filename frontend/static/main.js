@@ -22,6 +22,7 @@
         updateJob: null,
         updateConfirmPending: false,
         selectedUpdateTarget: null,
+        animateUpdateDetail: false,
         appsData: null,
         appsLoading: false,
     };
@@ -520,7 +521,9 @@
         const actionButtons = isControlled
             ? `<div class="button-row"><button type="button" id="updates-apply-btn" class="primary-button button-small" data-update-target="${esc(selectedId)}" data-target-version="${esc(activeItem.latest_version || "")}" ${canApply ? "" : "disabled"}>${applyLabel}</button>${cancelBtn}<button type="button" id="updates-rollback-btn" class="ghost-button button-small" data-update-target="${esc(selectedId)}" ${canRollback ? "" : "disabled"}>回滚上一版本</button></div>`
             : "";
-        return `<div class="page-grid"><div class="updates-workbench"><section class="panel updates-master"><div class="panel-head"><div><h3>基础设施组件</h3><p>上次检查：${upd.checked_at ? esc(new Date(upd.checked_at).toLocaleString("zh-CN", { hour12: false })) : "—"}</p></div><button type="button" id="updates-check-btn" class="ghost-button button-small" ${state.updatesLoading || isRunning ? "disabled" : ""}>${state.updatesLoading ? "检查中…" : "立即检查"}</button></div><div class="updates-nav-list">${listHtml}</div></section><section class="panel updates-detail-panel" data-active-target="${esc(selectedId)}"><div class="panel-head"><div><h3>${esc(activeItem.name || selectedId)}${isControlled ? " 受控更新" : ""}</h3><p>${esc(detailSub)}</p></div>${updateStatusPill(activeItem.status)}</div>${metaGrid}${actionButtons}${isControlled ? renderUpdateProgress(activeJob) : ""}<div id="updates-action-result" class="${actionClass}">${actionHtml}</div>${isMihomo && mihomo.release_notes ? `<details class="release-notes"><summary>查看 ${esc(mihomo.latest_version || "最新")} 更新说明</summary><pre>${esc(mihomo.release_notes)}</pre></details>` : ""}</section></div></div>`;
+        const swapCls = state.animateUpdateDetail ? " updates-detail-swap" : "";
+        state.animateUpdateDetail = false;
+        return `<div class="page-grid"><div class="updates-workbench"><section class="panel updates-master"><div class="panel-head"><div><h3>基础设施组件</h3><p>上次检查：${upd.checked_at ? esc(new Date(upd.checked_at).toLocaleString("zh-CN", { hour12: false })) : "—"}</p></div><button type="button" id="updates-check-btn" class="ghost-button button-small" ${state.updatesLoading || isRunning ? "disabled" : ""}>${state.updatesLoading ? "检查中…" : "立即检查"}</button></div><div class="updates-nav-list">${listHtml}</div></section><section class="panel updates-detail-panel${swapCls}" data-active-target="${esc(selectedId)}"><div class="panel-head"><div><h3>${esc(activeItem.name || selectedId)}${isControlled ? " 受控更新" : ""}</h3><p>${esc(detailSub)}</p></div>${updateStatusPill(activeItem.status)}</div>${metaGrid}${actionButtons}${isControlled ? renderUpdateProgress(activeJob) : ""}<div id="updates-action-result" class="${actionClass}">${actionHtml}</div>${isMihomo && mihomo.release_notes ? `<details class="release-notes"><summary>查看 ${esc(mihomo.latest_version || "最新")} 更新说明</summary><pre>${esc(mihomo.release_notes)}</pre></details>` : ""}</section></div></div>`;
     }
     function pageContent(page, data) {
         if (page === "overview")
@@ -779,6 +782,7 @@
             if (state.selectedUpdateTarget === target)
                 return;
             state.selectedUpdateTarget = target;
+            state.animateUpdateDetail = true;
             state.updateConfirmPending = false;
             state.updatesActionResult = null;
             render();
