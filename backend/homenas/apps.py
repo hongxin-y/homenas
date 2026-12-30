@@ -212,7 +212,7 @@ def list_apps() -> Dict[str, Any]:
         {
             "id": "seafile",
             "badge": "PAN",
-            "icon_url": "/static/icons/seafile.webp",
+            "icon_url": "/static/icons/seafile.svg",
             "accent": "blue",
             "name": "私有云盘 (Seafile)",
             "category": "文件同步 · Web + Android + Windows",

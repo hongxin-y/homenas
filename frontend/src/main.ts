@@ -367,7 +367,7 @@
         app.web_url ? `<a class="ghost-button button-small app-link-btn" href="${esc(app.web_url)}" target="_blank" rel="noopener noreferrer">打开 Web 端 ↗</a>` : "",
         ...extraDls.map((dl) => `<a class="ghost-button button-small app-link-btn" href="${esc(dl.url)}" download>${esc(dl.label)} (${bytes(dl.size_bytes)})</a>`),
       ].filter(Boolean).join("");
-      const iconFallback: Record<string, string> = { fin: "/static/icons/fin.svg", seafile: "/static/icons/seafile.webp", aippt: "/static/icons/aippt.png" };
+      const iconFallback: Record<string, string> = { fin: "/static/icons/fin.svg", seafile: "/static/icons/seafile.svg", aippt: "/static/icons/aippt.png" };
       const iconUrl = app.icon_url || iconFallback[app.id];
       const iconHtml = iconUrl
         ? `<img class="app-icon-img" src="${esc(iconUrl)}" alt="${esc(app.name)}" loading="lazy" />`
